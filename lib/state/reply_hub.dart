@@ -88,9 +88,13 @@ class ReplyHub {
   /// 还有没有没跑完的回复（退出应用时要看这个）。
   bool get hasActive => _tasks.values.any((t) => t.running);
 
-  /// 开一次新回复；同一会话如果还有没跑完的，先把它关掉。
+  /// 开一次新回复；同一会话如果还有没跑完的，先把它停掉。
   ReplyTask begin(String sessionId) {
-    _tasks[sessionId]?.close();
+    final old = _tasks[sessionId];
+    if (old != null && old.running) {
+      old.stop();
+      old.close();
+    }
     final task = ReplyTask(sessionId);
     _tasks[sessionId] = task;
     return task;
