@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../core/ui/app_exit.dart';
 import '../../core/ui/tg_theme.dart';
+import '../../state/reply_hub.dart';
 import '../contacts/contacts_screen.dart';
 import '../discover/discover_screen.dart';
 import '../extensions/extensions_screen.dart';
@@ -37,27 +40,40 @@ class _MainShellState extends State<MainShell> {
   @override
   Widget build(BuildContext context) {
     final p = TgTheme.of(context);
-    return Scaffold(
-      body: IndexedStack(index: _index, children: _pages),
-      bottomNavigationBar: Container(
-        decoration: BoxDecoration(
-          color: p.appBar,
-          border: Border(top: BorderSide(color: p.divider, width: 0.5)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SizedBox(
-            height: 56,
-            child: Row(
-              children: List.generate(_items.length, (i) {
-                return Expanded(
-                  child: _NavButton(
-                    item: _items[i],
-                    selected: i == _index,
-                    onTap: () => setState(() => _index = i),
-                  ),
-                );
-              }),
+    return PopScope(
+      // 返回键由这里决定：回复还没写完就先退到桌面，等它写完再让用户真正退出。
+      canPop: ReplyHub.instance.hasActive,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) return;
+        if (ReplyHub.instance.hasActive) {
+          final ok = await AppExit.moveToBack();
+          if (!ok) SystemNavigator.pop();
+          return;
+        }
+        SystemNavigator.pop();
+      },
+      child: Scaffold(
+        body: IndexedStack(index: _index, children: _pages),
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            color: p.appBar,
+            border: Border(top: BorderSide(color: p.divider, width: 0.5)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SizedBox(
+              height: 56,
+              child: Row(
+                children: List.generate(_items.length, (i) {
+                  return Expanded(
+                    child: _NavButton(
+                      item: _items[i],
+                      selected: i == _index,
+                      onTap: () => setState(() => _index = i),
+                    ),
+                  );
+                }),
+              ),
             ),
           ),
         ),

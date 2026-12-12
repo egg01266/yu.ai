@@ -35,6 +35,11 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                    // 回复还没写完时按返回键：收起到桌面，但进程和连接都留着。
+                    "moveToBack" -> {
+                        Handler(Looper.getMainLooper()).post { moveTaskToBack(true) }
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }

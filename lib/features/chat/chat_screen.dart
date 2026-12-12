@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -22,6 +21,7 @@ import '../../models/chat_role.dart';
 import '../../models/chat_session.dart';
 import '../../models/persona.dart';
 import '../../state/persona_controller.dart';
+import '../../state/reply_hub.dart';
 import '../../state/session_controller.dart';
 import '../../state/settings_controller.dart';
 import '../../state/usage_store.dart';
@@ -44,7 +44,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final _focus = FocusNode();
   final _scroll = ScrollController();
 
-  CancelToken? _cancel;
+  /// 这次回复挂在全局登记处上，页面销毁不会把它带走。
+  ReplyTask? _task;
   bool _streaming = false;
   String _streamText = '';
   String _streamReasoning = '';
@@ -77,6 +78,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// dispose 里不能再查 Provider，提前留个引用。
   late final SessionController _sessionRef;
+  late final ExtensionController _extRef;
 
   @override
   void initState() {
@@ -85,6 +87,17 @@ class _ChatScreenState extends State<ChatScreen> {
       context.read<SessionController>().activateSession(widget.sessionId);
     });
     _sessionRef = context.read<SessionController>();
+    _extRef = context.read<ExtensionController>();
+    // 上次退出这个会话时如果回复还没跑完，重新挂上去接着显示。
+    final running = ReplyHub.instance.of(widget.sessionId);
+    if (running != null && running.running) {
+      _task = running;
+      _streaming = true;
+      _streamText = running.textValue;
+      _streamReasoning = running.reasoningValue;
+      _streamTool = running.toolStatus;
+      running.addListener(_onTaskChanged);
+    }
     _input.addListener(() {
       final has = _input.text.trim().isNotEmpty;
       if (has != _hasText) setState(() => _hasText = has);
@@ -100,7 +113,9 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 注意：这里不取消请求。回复挂在 ReplyHub 上继续跑，
+    // 跑完自己落库；用户再进来就能看到完整回答。
+    _task?.removeListener(_onTaskChanged);
     // 离开会话：消息写回分片并从内存卸载（会话退役落盘）。
     _sessionRef.deactivateSession(widget.sessionId);
     _input.dispose();
@@ -110,7 +125,39 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  /// 回复任务有了新进展（新字 / 新工具状态 / 已结束）。
+  void _onTaskChanged() {
+    final task = _task;
+    if (!mounted || task == null) return;
+    setState(() {
+      _streamText = task.textValue;
+      _streamReasoning = task.reasoningValue;
+      _streamTool = task.toolStatus;
+      if (!task.running) _streaming = false;
+    });
+    if (task.running) {
+      _jumpToBottom();
+    } else {
+      // 已经收尾的任务不用再听它的消息了。
+      task.removeListener(_onTaskChanged);
+      if (identical(_task, task)) _task = null;
+    }
+  }
+
+  /// 用户主动点「停止」。
+  void _stopReply() {
+    final task = _task;
+    if (task == null) {
+      // 请求还没真正发出去（比如卡在联网搜索），直接把界面放开。
+      if (_streaming) setState(() => _streaming = false);
+      return;
+    }
+    task.stop();
+    ReplyHub.instance.stop(widget.sessionId);
+  }
+
   void _jumpToBottom({bool animate = false}) {
+    if (!mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scroll.hasClients) return;
       if (animate) {
@@ -127,7 +174,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _send() async {
     if (_streaming) {
-      _cancel?.cancel();
+      // 注意：这里的「停止」是用户主动点的；直接退出页面不会走这里。
+      _stopReply();
       return;
     }
     var rawText = _input.text.trim();
@@ -136,6 +184,9 @@ class _ChatScreenState extends State<ChatScreen> {
     if (rawText.isEmpty) rawText = attach!.isVideo ? '请看看这个视频' : '请看看这张图片';
     final settings = context.read<SettingsController>();
     final sessions = context.read<SessionController>();
+    // 后面可能已经离开页面，这些引用先拿好，避免用到已销毁的 context。
+    final personas = context.read<PersonaController>();
+    final usageStore = context.read<UsageStore>();
     final session = sessions.getSession(widget.sessionId);
     if (session == null) return;
 
@@ -187,7 +238,6 @@ class _ChatScreenState extends State<ChatScreen> {
     List<WebHit> hits = const [];
     if (_webOn) {
       hits = await _webSearch(rawText, settings);
-      if (!mounted) return;
     }
 
     final created = <ChatMessage>[];
@@ -209,16 +259,19 @@ class _ChatScreenState extends State<ChatScreen> {
       _jumpToBottom(animate: true);
       if (i < pieces.length - 1 && cfg.multiDelayMs > 0) {
         await Future<void>.delayed(Duration(milliseconds: cfg.multiDelayMs));
-        if (!mounted) return;
       }
     }
-    if (!mounted) return;
-    if (limited) {
+    if (limited && mounted) {
       await SystemToast.show(context, '单次最多 $cap 条，多出来的已省略');
     }
 
-    final toolkit = await _collectTools(settings);
-    if (!mounted) return;
+    AgentToolkit? toolkit;
+    try {
+      toolkit = await _collectTools(settings);
+    } catch (_) {
+      // 工具拉取失败只影响工具调用，不影响这次对话本身。
+      toolkit = null;
+    }
 
     final payload = _buildPayload(
       history: [
@@ -227,44 +280,44 @@ class _ChatScreenState extends State<ChatScreen> {
       ],
       latestUser: created.last,
       settings: settings,
-      persona: context.read<PersonaController>().byId(session.personaId),
+      persona: personas.byId(session.personaId),
       clean: cfg.contextClean,
       webHits: hits,
       toolEnabled: toolkit != null,
     );
 
-    _cancel = CancelToken();
+    // 从这里开始，回复挂在 ReplyHub 上：退出聊天框、把应用切到后台都不影响它，
+    // 只会断开界面上的显示，请求本身接着跑，拿到完整回复再落库。
+    final task = ReplyHub.instance.begin(widget.sessionId);
+    _task = task;
+    task.addListener(_onTaskChanged);
+
     final api = settings.buildApi();
-    final buffer = StringBuffer();
-    final reasoning = StringBuffer();
     final toolLog = <Map<String, dynamic>>[];
+    final usage = usageStore;
     var failed = false;
 
     void take(ChatChunk chunk) {
       if (chunk.reasoning) {
-        reasoning.write(chunk.text);
-        if (mounted) setState(() => _streamReasoning = reasoning.toString());
+        task.writeReasoning(chunk.text);
       } else {
-        buffer.write(chunk.text);
-        if (mounted) setState(() => _streamText = buffer.toString());
+        task.writeText(chunk.text);
       }
-      _jumpToBottom();
     }
 
     try {
       await _fillMedia(payload, settings);
-      if (!mounted) return;
       // 模型可以先调用工具再回答：把工具结果补回对话，最多追问 5 轮。
       for (var round = 0; ; round++) {
-        if (_cancel!.isCancelled) throw ChatApiException('已停止生成');
+        if (task.cancelled) throw ChatApiException('已停止生成');
         final lastRound = round >= 5;
         final turn = await api.chat(
           payload,
-          cancelToken: _cancel,
+          cancelToken: task.token,
           tools: lastRound ? null : toolkit?.toOpenAi(),
           onChunk: take,
         );
-        if (!mounted) return;
+        if (task.cancelled) throw ChatApiException('已停止生成');
         if (turn.toolCalls.isEmpty) break;
         if (lastRound) break;
 
@@ -281,8 +334,8 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         });
         for (final tc in turn.toolCalls) {
-          if (_cancel!.isCancelled) throw ChatApiException('已停止生成');
-          setState(() => _streamTool = '正在调用 ${tc.name}');
+          if (task.cancelled) throw ChatApiException('已停止生成');
+          task.setToolStatus('正在调用 ${tc.name}');
           var ok = true;
           String result;
           final tool = toolkit?[tc.name];
@@ -313,7 +366,7 @@ class _ChatScreenState extends State<ChatScreen> {
           payload.add({'role': 'user', 'content': '请直接根据已有结果回答，不要再调用工具。'});
         }
       }
-      if (mounted) setState(() => _streamTool = '');
+      task.setToolStatus('');
     } catch (e) {
       failed = true;
       final cancelled = e is ChatApiException && e.message == '已停止生成';
@@ -323,47 +376,56 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     } finally {
       await _releaseUploads(settings);
+
+      final content = task.textValue;
+      final think = task.reasoningValue;
+
+      // 不管界面还在不在，回复都要存下来：这时候用户可能早就退到会话列表了。
+      if (content.trim().isNotEmpty) {
+        final msg = ChatMessage(
+          id: 'a${DateTime.now().microsecondsSinceEpoch}',
+          role: ChatRole.assistant,
+          content: content,
+          timestampMs: DateTime.now().millisecondsSinceEpoch,
+          meta: {
+            if (think.isNotEmpty) 'reasoning': think,
+            if (toolLog.isNotEmpty) 'tools': toolLog,
+            if (failed) 'interrupted': true,
+          },
+        );
+        await sessions.addMessage(widget.sessionId, msg);
+        if (cfg.replyHaptic && mounted) HapticFeedback.mediumImpact();
+      }
+
+      // 用量统计：按收发的字符数粗估 token，用来盯住当日花费。
+      var inChars = 0;
+      for (final m in payload) {
+        inChars += contentText(m['content']).length;
+      }
+      final over = await usage.record(
+        inChars: inChars,
+        outChars: content.length + think.length,
+      );
+
+      // 收尾：从登记处摘掉，界面若还在就恢复输入栏。
+      ReplyHub.instance.end(task);
+      task.removeListener(_onTaskChanged);
+      if (identical(_task, task)) _task = null;
+
       if (mounted) {
-        final content = buffer.toString();
-        final think = reasoning.toString();
         setState(() {
           _streaming = false;
           _streamText = '';
           _streamReasoning = '';
-          _streamTool = '';
+          _streamTool = task.toolStatus;
         });
         if (content.trim().isNotEmpty) {
-          final msg = ChatMessage(
-            id: 'a${DateTime.now().microsecondsSinceEpoch}',
-            role: ChatRole.assistant,
-            content: content,
-            timestampMs: DateTime.now().millisecondsSinceEpoch,
-            meta: {
-              if (think.isNotEmpty) 'reasoning': think,
-              if (toolLog.isNotEmpty) 'tools': toolLog,
-              if (failed) 'interrupted': true,
-            },
-          );
-          await sessions.addMessage(widget.sessionId, msg);
-          if (cfg.replyHaptic) HapticFeedback.mediumImpact();
+          _jumpToBottom(animate: true);
         } else if (!failed) {
           // 出错时已经弹过具体原因，这里只在「请求成功但没内容」时兜底提示一次。
           await SystemToast.show(context, '没有收到内容，请检查服务配置');
         }
-        _cancel = null;
-        _jumpToBottom(animate: true);
-
-        // 用量统计：按收发的字符数粗估 token，用来盯住当日花费。
-        var inChars = 0;
-        for (final m in payload) {
-          inChars += contentText(m['content']).length;
-        }
-        final usage = context.read<UsageStore>();
-        final over = await usage.record(
-          inChars: inChars,
-          outChars: content.length + think.length,
-        );
-        if (over && mounted) {
+        if (over) {
           await SystemToast.show(
             context,
             '今日用量约 ${usage.todayCost.toStringAsFixed(2)} 元，已超过提醒线',
@@ -436,7 +498,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final systemParts = <String>[];
 
     // 记忆：默认不带；打开后按相关度挑几条，或者带上完整记忆库。
-    final memories = context.read<SessionController>().memories;
+    final memories = _sessionRef.memories;
     if (cfg.memoryMode == 'full' && memories.isNotEmpty) {
       systemParts.add(
         '下面是你保存的长期记忆（关于用户或过往对话）。回答时自然参考，不要逐条复述：\n'
@@ -599,10 +661,13 @@ class _ChatScreenState extends State<ChatScreen> {
       String text, SettingsController settings) async {
     final key = settings.config.tavilyKey.trim();
     if (key.isEmpty) {
-      await SystemToast.show(context, '请先在「设置 → 联网与工具」里填写 Tavily API Key');
+      if (mounted) {
+        await SystemToast.show(
+            context, '请先在「设置 → 联网与工具」里填写 Tavily API Key');
+      }
       return const [];
     }
-    setState(() => _streamTool = '正在联网搜索');
+    if (mounted) setState(() => _streamTool = '正在联网搜索');
     try {
       final hits = await TavilySearch.search(text, key);
       if (hits.isEmpty && mounted) {
@@ -621,7 +686,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// 这次请求模型可以调用的工具（MCP 服务器 + 插件声明的工具）。
   Future<AgentToolkit?> _collectTools(SettingsController settings) async {
-    final ext = context.read<ExtensionController>();
+    final ext = _extRef;
     final extra = <AgentTool>[
       for (final t in ext.tools.tools.values)
         AgentTool(
@@ -635,7 +700,6 @@ class _ChatScreenState extends State<ChatScreen> {
         ? await McpServerStore.load()
         : const <McpServer>[];
     if (extra.isEmpty && servers.isEmpty) return null;
-    if (!mounted) return null;
     final kit = await AgentToolkit.collect(
       servers: servers,
       extra: extra,
