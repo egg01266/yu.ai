@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_version.dart';
-import '../../core/net/oct_client.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
 import '../../core/ui/update_dialog.dart';

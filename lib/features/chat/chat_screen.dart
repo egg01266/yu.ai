@@ -7,7 +7,6 @@ import '../../core/media/media_store.dart';
 import '../../core/net/frames.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
-import '../../models/conversation.dart';
 import '../../models/message.dart';
 import '../../state/chat_store.dart';
 import '../../state/im_client.dart';
@@ -96,11 +95,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _pickAndSend() async {
     if (_sendingFile) return;
+    final client = context.read<ImClient>();
     final picked = await MediaStore.pick(MediaKind.image);
     if (picked == null) return;
+    if (!mounted) return;
     setState(() => _sendingFile = true);
     try {
-      await context.read<ImClient>().sendFile(
+      await client.sendFile(
             widget.conversationId,
             File(picked.path),
             fileName: picked.path.split(RegExp(r'[\\/]')).last,
@@ -371,13 +372,13 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     );
 
-    if (!mounted) return;
+    if (!context.mounted) return;
     if (action == 'clear') {
       context.read<ChatStore>().clearHistory(widget.conversationId);
     } else if (action == 'leave' && conversation != null) {
       try {
         await context.read<ImClient>().leaveGroup(conversation.groupId);
-        if (!mounted) return;
+        if (!context.mounted) return;
         Navigator.of(context).maybePop();
       } on OctProtocolException catch (e) {
         _toast(e.message);
@@ -482,7 +483,7 @@ class _Bubble extends StatelessWidget {
               File(path),
               width: 200,
               fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => _downloadTile(context, '图片'),
+              errorBuilder: (_, _, _) => _downloadTile(context, '图片'),
             ),
           );
         }

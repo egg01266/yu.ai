@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
-import '../core/net/cert_pin.dart';
 import '../core/net/file_transfer.dart';
 import '../core/net/frames.dart';
 import '../core/net/oct_client.dart';

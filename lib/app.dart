@@ -35,7 +35,7 @@ class ImApp extends StatelessWidget {
       child: Consumer<SettingsController>(
         builder: (context, s, _) => ValueListenableBuilder<int>(
           valueListenable: CrashGuard.epoch,
-          builder: (_, epoch, __) => MaterialApp(
+          builder: (_, epoch, _) => MaterialApp(
             key: ValueKey('app-$epoch'),
             navigatorKey: CrashGuard.navigatorKey,
             title: 'yu.ai',

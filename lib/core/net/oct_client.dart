@@ -5,6 +5,10 @@ import 'dart:io';
 import 'frames.dart';
 import 'cert_pin.dart';
 
+// 协议常量与异常统一从这一层导出，调用方只 import 本文件即可。
+export 'frames.dart' show OctLimits, OctProtocolException, OctFrames, normalizeGroupId;
+export 'cert_pin.dart' show OctAccount;
+
 /// 连接状态。
 enum OctConnState { idle, connecting, hello, ready, closed }
 

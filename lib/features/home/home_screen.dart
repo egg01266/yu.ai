@@ -50,7 +50,7 @@ class HomeScreen extends StatelessWidget {
           ? _EmptyState(onCreate: () => _startChat(context))
           : ListView.separated(
               itemCount: conversations.length,
-              separatorBuilder: (_, __) => Padding(
+              separatorBuilder: (_, _) => Padding(
                 padding: const EdgeInsets.only(left: 84),
                 child: Container(height: 0.5, color: p.divider),
               ),

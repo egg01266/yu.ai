@@ -5,7 +5,6 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
-import 'frames.dart';
 import 'oct_client.dart';
 
 /// 一次上传完成后的结果。
@@ -26,8 +25,6 @@ class FileTransfer {
   final OctClient client;
 
   FileTransfer(this.client);
-
-  static final Random _random = Random.secure();
 
   // ---------------------------------------------------------------- 上传
 

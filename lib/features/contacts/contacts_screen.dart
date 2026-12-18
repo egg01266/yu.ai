@@ -78,7 +78,7 @@ class ContactsScreen extends StatelessWidget {
                     try {
                       await context.read<ImClient>().acceptFriend(entry.key);
                     } on OctProtocolException catch (e) {
-                      _toast(context, e.message);
+                      if (context.mounted) _toast(context, e.message);
                     }
                   },
                   child: Text('接受', style: TextStyle(color: p.accent)),
@@ -105,8 +105,7 @@ class ContactsScreen extends StatelessWidget {
                 style: TextStyle(color: p.secondaryText, fontSize: 12),
               ),
               onTap: () async {
-                final conversation =
-                    await store.ensureGroup(group);
+                final conversation = store.ensureGroup(group);
                 if (!context.mounted) return;
                 await Navigator.of(context).push(
                   MaterialPageRoute(
@@ -180,11 +179,13 @@ class ContactsScreen extends StatelessWidget {
     controller.dispose();
     if (uid == null || uid.isEmpty) return;
     if (!context.mounted) return;
+    final client = context.read<ImClient>();
     try {
-      await context.read<ImClient>().addFriend(uid);
+      await client.addFriend(uid);
+      if (!context.mounted) return;
       _toast(context, '好友请求已发送');
     } on OctProtocolException catch (e) {
-      _toast(context, e.message);
+      if (context.mounted) _toast(context, e.message);
     }
   }
 
