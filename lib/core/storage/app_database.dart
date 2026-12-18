@@ -8,16 +8,19 @@ class AppDatabase {
   static const String boxContacts = 'contacts';
   static const String boxConversations = 'conversations';
   static const String boxMessages = 'messages';
+  static const String boxGroups = 'groups';
 
   late Box _contacts;
   late Box _conversations;
   late Box _messages;
+  late Box _groups;
 
   Future<void> init() async {
     await Hive.initFlutter();
     _contacts = await Hive.openBox(boxContacts);
     _conversations = await Hive.openBox(boxConversations);
     _messages = await Hive.openBox(boxMessages);
+    _groups = await Hive.openBox(boxGroups);
   }
 
   Box get contacts => _contacts;
@@ -25,6 +28,9 @@ class AppDatabase {
 
   /// 消息按会话分片：一个会话一条记录，键是会话 id，值是消息数组。
   Box get messages => _messages;
+
+  /// 群信息（群名 / 成员数 / 群主）。
+  Box get groups => _groups;
 
   Future<void> put(Box box, String key, Map<String, dynamic> value) =>
       box.put(key, value);

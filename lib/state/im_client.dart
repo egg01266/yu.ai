@@ -1,0 +1,785 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../core/net/cert_pin.dart';
+import '../core/net/file_transfer.dart';
+import '../core/net/frames.dart';
+import '../core/net/oct_client.dart';
+import '../models/chat_group.dart';
+import '../models/conversation.dart';
+import '../models/message.dart';
+import 'chat_store.dart';
+
+/// 连接状态。
+enum ImStatus { offline, connecting, authenticating, online }
+
+/// OctChat 协议客户端：鉴权、在线名单、私聊 / 群聊、好友、离线水位与文件。
+class ImClient extends ChangeNotifier {
+  ImClient({
+    required this.store,
+    this.onTrustCertificate,
+  });
+
+  final ChatStore store;
+
+  /// 首次连接自签 / 未知证书时询问用户是否信任。
+  final Future<bool> Function(String fingerprint)? onTrustCertificate;
+
+  OctClient? _client;
+  FileTransfer? _files;
+  StreamSubscription<Map<String, dynamic>>? _pushSub;
+  Completer<Map<String, dynamic>>? _helloCompleter;
+
+  OctAccount account = OctAccount();
+  ImStatus status = ImStatus.offline;
+  String? lastError;
+
+  /// 当前打开的会话（在线时收到消息不累加未读）。
+  String? activeConversationId;
+
+  /// 待我处理的好友请求：uid → 昵称。
+  final Map<String, String> friendRequests = {};
+
+  bool _guest = false;
+  final List<int> _offlineIds = [];
+  Timer? _offlineAckTimer;
+
+  bool get isGuest => _guest;
+  bool get online => status == ImStatus.online;
+  String get selfUid => account.uid;
+  String get selfName => account.name;
+  String? get certificate => _client?.certificate;
+
+  // ---------------------------------------------------------------- 启动
+
+  Future<void> init() async {
+    account = await OctAccount.load();
+    _guest = account.sessionToken.isNotEmpty && account.username.isEmpty;
+  }
+
+  // ---------------------------------------------------------------- 登录
+
+  /// 账号密码登录 / 注册。注册时 `name` 为昵称（1–24 字）。
+  Future<void> loginWithPassword({
+    required String host,
+    required int port,
+    required String username,
+    required String password,
+    String name = '',
+    bool register = false,
+    String inviteToken = '',
+  }) async {
+    await _connect(
+      host: host,
+      port: port,
+      inviteToken: inviteToken,
+      guest: false,
+      hello: {
+        't': 'hello',
+        'v': 2,
+        'auth_action': register ? 'register' : 'login',
+        'username': username,
+        'password': password,
+        if (register && name.isNotEmpty) 'name': name,
+      },
+    );
+  }
+
+  /// 游客登录：必须携带服务端配置的官方客户端凭据。
+  Future<void> loginAsGuest({
+    required String host,
+    required int port,
+    required String appId,
+    required String appKey,
+    String uid = '',
+    String inviteToken = '',
+  }) async {
+    await _connect(
+      host: host,
+      port: port,
+      inviteToken: inviteToken,
+      guest: true,
+      hello: {
+        't': 'hello',
+        'v': 2,
+        'auth_action': 'guest',
+        'app_id': appId,
+        'app_key': appKey,
+        if (uid.isNotEmpty) 'uid': uid,
+      },
+    );
+  }
+
+  /// 用本地保存的 session token 免密恢复登录。没有 token 时抛错。
+  Future<void> resume() async {
+    if (!account.canResume) {
+      throw OctProtocolException('登录已失效，请重新登录');
+    }
+    await _connect(
+      host: account.host,
+      port: account.port,
+      inviteToken: account.inviteToken,
+      guest: account.username.isEmpty,
+      hello: {
+        't': 'hello',
+        'v': 2,
+        'auth_action': 'session',
+        'session': account.sessionToken,
+      },
+    );
+  }
+
+  Future<void> _connect({
+    required String host,
+    required int port,
+    required bool guest,
+    required String inviteToken,
+    required Map<String, dynamic> hello,
+  }) async {
+    await disconnect(keepAccount: true);
+    _guest = guest;
+    account
+      ..host = host
+      ..port = port
+      ..inviteToken = inviteToken;
+
+    status = ImStatus.connecting;
+    lastError = null;
+    notifyListeners();
+
+    final client = OctClient(
+      host: host,
+      port: port,
+      inviteToken: inviteToken,
+      onTrustCertificate: onTrustCertificate,
+    );
+    _client = client;
+
+    try {
+      await client.connect();
+      _files = FileTransfer(client);
+
+      final helloCompleter = Completer<Map<String, dynamic>>();
+      _helloCompleter = helloCompleter;
+
+      _pushSub = client.pushes.listen((frame) {
+        final type = frame['t'] as String? ?? '';
+        if (type == 'welcome') {
+          if (!helloCompleter.isCompleted) helloCompleter.complete(frame);
+          return;
+        }
+        // 鉴权失败时服务端发带 code 的 error 后立即断开，直接让 hello 失败。
+        if (type == 'error' && frame['code'] != null) {
+          if (!helloCompleter.isCompleted) {
+            helloCompleter.completeError(OctProtocolException(
+              (frame['error'] as String?) ?? '登录失败',
+              code: frame['code'] as String?,
+              accountRequired: frame['account_required'] == true,
+            ));
+          }
+          return;
+        }
+        _onPush(frame);
+      });
+
+      status = ImStatus.authenticating;
+      notifyListeners();
+
+      client.send({
+        ...hello,
+        'token': inviteToken.isEmpty ? null : inviteToken,
+        'device': Platform.operatingSystem,
+        'sync_since': store.maxSyncedMs,
+        'caps': {
+          'proto': [1],
+          'aead': <String>[],
+          'file_enc': false,
+          'prekey': false,
+          'privacy': false,
+        },
+      }..removeWhere((key, value) => value == null));
+
+      final welcome = await helloCompleter.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () => throw OctProtocolException('登录超时，服务端没有回应'),
+      );
+
+      _applyWelcome(welcome, guest: guest);
+      _helloCompleter = null;
+    } catch (e) {
+      lastError = e is OctProtocolException ? e.message : '$e';
+      status = ImStatus.offline;
+      await _teardown();
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  void _applyWelcome(Map<String, dynamic> welcome, {required bool guest}) {
+    final self = (welcome['self'] as Map?)?.cast<String, dynamic>() ?? {};
+    account
+      ..uid = (self['uid'] as String?) ?? ''
+      ..name = (self['name'] as String?) ?? ''
+      ..username = (welcome['username'] as String?) ?? ''
+      ..sessionToken = (welcome['session_token'] as String?) ?? account.sessionToken;
+    store.selfUid = account.uid;
+    if (guest) account.username = '';
+    account.save();
+
+    final friends = <String>[];
+    final rawFriends = welcome['friends'];
+    if (rawFriends is List) {
+      for (final item in rawFriends) {
+        if (item is String && item.isNotEmpty) friends.add(item);
+      }
+    }
+    store.applyFriends(friends);
+
+    final users = welcome['users'];
+    if (users is List) store.applyPresence(users);
+
+    final groups = <ChatGroup>[];
+    final rawGroups = welcome['groups'];
+    if (rawGroups is List) {
+      for (final item in rawGroups) {
+        if (item is Map) {
+          groups.add(ChatGroup.fromFrame(item.cast<String, dynamic>()));
+        }
+      }
+    }
+    store.applyGroups(groups);
+
+    friendRequests.clear();
+    final rawRequests = welcome['friend_requests'];
+    if (rawRequests is List) {
+      for (final item in rawRequests) {
+        if (item is Map) {
+          final map = item.cast<String, dynamic>();
+          final uid = (map['uid'] as String?) ?? '';
+          if (uid.isNotEmpty) {
+            friendRequests[uid] = (map['name'] as String?) ?? uid;
+          }
+        }
+      }
+    }
+
+    status = ImStatus.online;
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- 推送
+
+  void _onPush(Map<String, dynamic> frame) {
+    final t = frame['t'] as String? ?? '';
+    switch (t) {
+      case 'presence':
+        final users = frame['users'];
+        if (users is List) store.applyPresence(users);
+        break;
+
+      case 'dm':
+        _onIncomingDm(frame);
+        break;
+
+      case 'group':
+        _onIncomingGroup(frame);
+        break;
+
+      case 'groups':
+        final raw = frame['groups'];
+        if (raw is List) {
+          final groups = <ChatGroup>[];
+          for (final item in raw) {
+            if (item is Map) {
+              groups.add(ChatGroup.fromFrame(item.cast<String, dynamic>()));
+            }
+          }
+          store.applyGroups(groups);
+        }
+        break;
+
+      case 'group.created':
+      case 'group_info':
+        final info = (frame['group_info'] as Map?)?.cast<String, dynamic>();
+        if (info != null) store.applyGroupInfo(ChatGroup.fromFrame(info));
+        break;
+
+      case 'friends':
+        final raw = frame['friends'];
+        if (raw is List) {
+          store.applyFriends(
+            raw.whereType<String>().toList(growable: false),
+          );
+        }
+        final rawRequests = frame['friend_requests'];
+        if (rawRequests is List) {
+          friendRequests.clear();
+          for (final item in rawRequests) {
+            if (item is Map) {
+              final map = item.cast<String, dynamic>();
+              final uid = (map['uid'] as String?) ?? '';
+              if (uid.isNotEmpty) {
+                friendRequests[uid] = (map['name'] as String?) ?? uid;
+              }
+            }
+          }
+        }
+        notifyListeners();
+        break;
+
+      case 'friend.request':
+        final from = frame['from'] as String? ?? '';
+        if (from.isNotEmpty) {
+          friendRequests[from] = (frame['name'] as String?) ?? from;
+          store.ensureContact(from, name: frame['name'] as String?);
+          notifyListeners();
+        }
+        break;
+
+      case 'friend.accepted':
+        final from = frame['from'] as String? ?? '';
+        if (from.isNotEmpty) {
+          friendRequests.remove(from);
+          store.ensureContact(from, name: frame['name'] as String?, isFriend: true);
+          notifyListeners();
+        }
+        break;
+
+      case 'file.notify':
+        _onFileNotify(frame);
+        break;
+
+      case 'error':
+        lastError = (frame['error'] as String?) ?? '操作失败';
+        notifyListeners();
+        break;
+
+      case '_closed':
+        lastError = (frame['error'] as String?) ?? '连接已断开';
+        status = ImStatus.offline;
+        notifyListeners();
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  void _onIncomingDm(Map<String, dynamic> frame) {
+    final from = frame['from'] as String? ?? '';
+    if (from.isEmpty) return;
+    final v = (frame['v'] as num?)?.toInt() ?? 1;
+    if (v >= 2) {
+      // v2 端到端加密信封尚未在客户端实现，收到时明确提示而不是当明文显示。
+      lastError = '收到一条隐私对话消息，当前客户端还不支持解密';
+      notifyListeners();
+      return;
+    }
+
+    store.ensureContact(from, name: frame['name'] as String?);
+    final conversation = store.ensureDm(from);
+
+    final timestampMs =
+        (frame['at'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch;
+    final text = (frame['text'] as String?) ?? '';
+    final msgId = (frame['msg_id'] as String?) ?? '';
+
+    final added = store.addMessage(
+      conversation.id,
+      Message(
+        id: msgId.isEmpty ? '${timestampMs}_$from' : msgId,
+        msgId: msgId,
+        outgoing: false,
+        kind: MessageKind.text,
+        content: text,
+        timestampMs: timestampMs,
+        queued: frame['queued'] == true,
+        v: v,
+      ),
+      preview: text,
+      unread: activeConversationId != conversation.id,
+    );
+    if (added && activeConversationId == conversation.id) {
+      store.markRead(conversation.id);
+    }
+    _trackOfflineId(frame);
+  }
+
+  void _onIncomingGroup(Map<String, dynamic> frame) {
+    final info = (frame['group_info'] as Map?)?.cast<String, dynamic>();
+    if (info != null) {
+      store.applyGroupInfo(ChatGroup.fromFrame(info));
+      return;
+    }
+
+    final gid = (frame['group'] as String?) ?? '';
+    if (gid.isEmpty) return;
+
+    final existing = store.groupOf(gid) ??
+        ChatGroup(id: gid, name: gid);
+    final conversation = store.ensureGroup(existing);
+
+    final timestampMs =
+        (frame['at'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch;
+    final text = (frame['text'] as String?) ?? '';
+    final msgId = (frame['msg_id'] as String?) ?? '';
+    final from = (frame['from'] as String?) ?? '';
+    final name = (frame['name'] as String?) ?? '';
+    if (from.isNotEmpty) {
+      store.ensureContact(from, name: name);
+    }
+
+    final added = store.addMessage(
+      conversation.id,
+      Message(
+        id: msgId.isEmpty ? '${timestampMs}_$gid' : msgId,
+        msgId: msgId,
+        outgoing: false,
+        kind: MessageKind.text,
+        content: text,
+        timestampMs: timestampMs,
+        queued: frame['queued'] == true,
+      ),
+      preview: name.isEmpty ? text : '$name：$text',
+      unread: activeConversationId != conversation.id,
+    );
+    if (added && activeConversationId == conversation.id) {
+      store.markRead(conversation.id);
+    }
+    _trackOfflineId(frame);
+  }
+
+  void _onFileNotify(Map<String, dynamic> frame) {
+    final file = (frame['file'] as Map?)?.cast<String, dynamic>();
+    if (file == null) return;
+
+    final fileId = (file['file_id'] as String?) ?? (file['id'] as String?) ?? '';
+    if (fileId.isEmpty) return;
+    final owner = (file['owner_uid'] as String?) ?? '';
+    final gid = (file['group_id'] as String?) ?? '';
+    final mime = (file['mime'] as String?) ?? '';
+    final name = (file['display_name'] as String?) ??
+        (file['file_name'] as String?) ??
+        '文件';
+    final size = (file['size'] as num?)?.toInt() ?? 0;
+    final sha = (file['sha256'] as String?) ?? '';
+
+    final Conversation conversation;
+    if (gid.isNotEmpty) {
+      conversation = store.ensureGroup(
+        store.groupOf(gid) ?? ChatGroup(id: gid, name: gid),
+      );
+    } else if (owner.isNotEmpty) {
+      conversation = store.ensureDm(owner);
+    } else {
+      return;
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final isImage = mime.toLowerCase().startsWith('image/');
+    store.addMessage(
+      conversation.id,
+      Message(
+        id: fileId,
+        msgId: 'file:$fileId',
+        outgoing: owner == account.uid,
+        kind: isImage ? MessageKind.image : MessageKind.file,
+        content: '',
+        timestampMs: now,
+        fileId: fileId,
+        fileName: name,
+        fileSize: size,
+        mime: mime,
+        sha256: sha,
+      ),
+      preview: isImage ? '[图片]' : '[文件] $name',
+      unread: activeConversationId != conversation.id,
+    );
+  }
+
+  /// 离线补发帧带 `offline_id`，处理完统一 ack 一次。
+  void _trackOfflineId(Map<String, dynamic> frame) {
+    final id = (frame['offline_id'] as num?)?.toInt();
+    if (id == null || id <= 0) return;
+    _offlineIds.add(id);
+    _offlineAckTimer?.cancel();
+    _offlineAckTimer = Timer(const Duration(milliseconds: 800), _flushOfflineAck);
+  }
+
+  Future<void> _flushOfflineAck() async {
+    if (_offlineIds.isEmpty) return;
+    final client = _client;
+    if (client == null) return;
+    final ids = List<int>.from(_offlineIds);
+    _offlineIds.clear();
+    try {
+      await client.request({'t': 'offline.ack', 'offline_ids': ids});
+    } catch (_) {
+      // 失败下轮再 ack，服务端会重复补发，靠 msg_id 去重。
+      _offlineIds.addAll(ids);
+    }
+  }
+
+  // ---------------------------------------------------------------- 发消息
+
+  Future<void> sendText(String conversationId, String text) async {
+    final client = _requireClient();
+    final error = validateText(text);
+    if (error != null) throw OctProtocolException(error);
+
+    final conversation = store.conversationOf(conversationId);
+    if (conversation == null) throw OctProtocolException('会话不存在');
+    if (conversation.isGroup && text.trim().runes.length > OctLimits.maxTextRunes) {
+      throw OctProtocolException('消息太长');
+    }
+
+    final content = text.trim();
+    final msgId = OctFrames.newMsgId();
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    store.addMessage(
+      conversationId,
+      Message(
+        id: msgId,
+        msgId: msgId,
+        outgoing: true,
+        kind: MessageKind.text,
+        content: content,
+        timestampMs: now,
+        state: DeliveryState.sending,
+      ),
+      preview: content,
+    );
+
+    try {
+      final frame = conversation.isGroup
+          ? await client.request({
+              't': 'group.send',
+              'group': conversation.groupId,
+              'text': content,
+              'msg_id': msgId,
+              'seq': now,
+            })
+          : await client.request({
+              't': 'dm',
+              'v': 1,
+              'to': conversation.peerUid,
+              'text': content,
+              'msg_id': msgId,
+              'seq': now,
+            });
+
+      final queued = frame['queued'] == true;
+      store.setMessageState(
+        conversationId,
+        msgId,
+        queued ? DeliveryState.queued : DeliveryState.sent,
+        queued: queued,
+        timestampMs: (frame['at'] as num?)?.toInt(),
+      );
+    } catch (e) {
+      store.setMessageState(conversationId, msgId, DeliveryState.failed);
+      rethrow;
+    }
+  }
+
+  // ---------------------------------------------------------------- 群
+
+  Future<ChatGroup> createGroup(String name) async {
+    final client = _requireClient();
+    final resp = await client.request({'t': 'group.create', 'name': name.trim()});
+    final info = (resp['group_info'] as Map?)?.cast<String, dynamic>();
+    if (info == null) throw OctProtocolException('服务端没有返回群信息');
+    final group = ChatGroup.fromFrame(info);
+    store.applyGroupInfo(group);
+    return group;
+  }
+
+  Future<ChatGroup> joinGroup(String groupId) async {
+    final client = _requireClient();
+    final resp = await client.request({
+      't': 'group.join',
+      'group': normalizeGroupId(groupId),
+    });
+    final info = (resp['group_info'] as Map?)?.cast<String, dynamic>();
+    if (info == null) throw OctProtocolException('服务端没有返回群信息');
+    final group = ChatGroup.fromFrame(info);
+    store.applyGroupInfo(group);
+    return group;
+  }
+
+  Future<void> leaveGroup(String gid) async {
+    final client = _requireClient();
+    await client.request({'t': 'group.leave', 'group': gid});
+    store.deleteConversation(Conversation.groupIdOf(gid));
+  }
+
+  // ---------------------------------------------------------------- 好友
+
+  Future<void> addFriend(String uid) async {
+    final client = _requireClient();
+    await client.request({'t': 'friend.add', 'to': uid});
+  }
+
+  Future<void> acceptFriend(String uid) async {
+    final client = _requireClient();
+    await client.request({'t': 'friend.accept', 'to': uid});
+    friendRequests.remove(uid);
+    store.ensureContact(uid, isFriend: true);
+    notifyListeners();
+  }
+
+  Future<void> removeFriend(String uid) async {
+    final client = _requireClient();
+    await client.request({'t': 'friend.remove', 'to': uid});
+    store.ensureContact(uid, isFriend: false);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- 文件
+
+  /// 发送图片 / 文件：走 `file.request → chunk → commit`，完成后本地先显示。
+  Future<void> sendFile(
+    String conversationId,
+    File file, {
+    required String fileName,
+    required String mime,
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    _requireClient();
+    final files = _files;
+    if (files == null) throw OctProtocolException('连接还没准备好');
+
+    final conversation = store.conversationOf(conversationId);
+    if (conversation == null) throw OctProtocolException('会话不存在');
+
+    final isImage = mime.toLowerCase().startsWith('image/');
+    final msgId = OctFrames.newMsgId();
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    store.addMessage(
+      conversationId,
+      Message(
+        id: msgId,
+        msgId: msgId,
+        outgoing: true,
+        kind: isImage ? MessageKind.image : MessageKind.file,
+        content: file.path,
+        timestampMs: now,
+        state: DeliveryState.sending,
+        fileName: fileName,
+        fileSize: await file.length(),
+        mime: mime,
+      ),
+      preview: isImage ? '[图片]' : '[文件] $fileName',
+    );
+
+    try {
+      final uploaded = await files.upload(
+        file: file,
+        fileName: fileName,
+        mime: mime,
+        targetUid: conversation.isGroup ? null : conversation.peerUid,
+        groupId: conversation.isGroup ? conversation.groupId : null,
+        onProgress: onProgress,
+      );
+      store.attachUpload(
+        conversationId,
+        msgId,
+        fileId: uploaded.fileId,
+        sha256: uploaded.sha256,
+        size: uploaded.size,
+      );
+      // file.commit 后的 file.ready 已经由 request 返回，接收方由 file.notify 得知。
+      store.setMessageState(conversationId, msgId, DeliveryState.sent);
+    } catch (e) {
+      store.setMessageState(conversationId, msgId, DeliveryState.failed);
+      rethrow;
+    }
+  }
+
+  /// 下载附件到应用目录，校验 SHA-256 后回 `file.ack`。
+  Future<String> downloadAttachment(
+    String conversationId,
+    Message message, {
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final files = _files;
+    if (files == null) throw OctProtocolException('连接还没准备好');
+    final fileId = message.fileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw OctProtocolException('这条消息没有附件');
+    }
+    if (message.content.isNotEmpty && File(message.content).existsSync()) {
+      return message.content;
+    }
+
+    final dir = await getApplicationSupportDirectory();
+    final safeName = (message.fileName ?? fileId).replaceAll(
+      RegExp(r'[^\w\u4e00-\u9fa5.\-]'),
+      '_',
+    );
+    final path = '${dir.path}/media/${fileId}_$safeName';
+
+    final local = await files.download(
+      fileId: fileId,
+      size: message.fileSize ?? 0,
+      expectedSha256: message.sha256 ?? '',
+      savePath: path,
+      onProgress: onProgress,
+    );
+    store.setMessagePath(conversationId, message.msgId, local);
+    return local;
+  }
+
+  // ---------------------------------------------------------------- 断开
+
+  OctClient _requireClient() {
+    final client = _client;
+    if (client == null || !client.isOpen || status != ImStatus.online) {
+      throw OctProtocolException('还没连上服务器');
+    }
+    return client;
+  }
+
+  Future<void> disconnect({bool keepAccount = true}) async {
+    await _teardown();
+    status = ImStatus.offline;
+    if (!keepAccount) {
+      store.selfUid = '';
+    }
+    notifyListeners();
+  }
+
+  Future<void> logout() async {
+    await _teardown();
+    await account.clearSession();
+    status = ImStatus.offline;
+    store.selfUid = '';
+    notifyListeners();
+  }
+
+  Future<void> _teardown() async {
+    _offlineAckTimer?.cancel();
+    _offlineAckTimer = null;
+    await _pushSub?.cancel();
+    _pushSub = null;
+    await _client?.close();
+    _client = null;
+    _files = null;
+    final helloCompleter = _helloCompleter;
+    if (helloCompleter != null && !helloCompleter.isCompleted) {
+      helloCompleter.completeError(OctProtocolException('连接已关闭'));
+    }
+    _helloCompleter = null;
+  }
+
+  @override
+  void dispose() {
+    _teardown();
+    super.dispose();
+  }
+}

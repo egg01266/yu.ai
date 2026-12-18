@@ -2,13 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_version.dart';
+import '../../core/net/oct_client.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
 import '../../core/ui/update_dialog.dart';
 import '../../state/chat_store.dart';
+import '../../state/im_client.dart';
 import '../../state/settings_controller.dart';
 
-/// 我的：本机昵称、主题、更新与版本信息。
+/// 我的：账号、服务器、主题、更新。
 class MineScreen extends StatelessWidget {
   const MineScreen({super.key});
 
@@ -17,6 +19,7 @@ class MineScreen extends StatelessWidget {
     final p = context.tg;
     final settings = context.watch<SettingsController>();
     final store = context.watch<ChatStore>();
+    final im = context.watch<ImClient>();
 
     return Scaffold(
       backgroundColor: p.background,
@@ -41,48 +44,71 @@ class MineScreen extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.only(top: 8, bottom: 24),
         children: [
-          InkWell(
-            onTap: () => _editNickname(context, settings),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-              child: Row(
-                children: [
-                  TgAvatar(
-                    name: settings.nickname,
-                    size: 64,
-                    colorSeed: settings.avatarSeed,
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          settings.nickname,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: p.primaryText,
-                            fontSize: 20,
-                            fontWeight: FontWeight.w600,
-                          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            child: Row(
+              children: [
+                TgAvatar(
+                  name: im.selfName.isEmpty ? '我' : im.selfName,
+                  size: 64,
+                  colorSeed: settings.avatarSeed,
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        im.selfName.isEmpty ? '未登录' : im.selfName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: p.primaryText,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w600,
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '${store.contacts.length} 位联系人 · '
-                          '${store.conversations.length} 个会话',
-                          style: TextStyle(
-                            color: p.secondaryText,
-                            fontSize: 13,
-                          ),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        im.selfUid.isEmpty ? '—' : im.selfUid,
+                        style: TextStyle(
+                          color: p.secondaryText,
+                          fontSize: 13,
+                          fontFamily: 'monospace',
                         ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        im.isGuest ? '游客账号 · 单设备' : '账号 · 多端同步',
+                        style: TextStyle(color: p.secondaryText, fontSize: 12),
+                      ),
+                    ],
                   ),
-                  Icon(Icons.chevron_right, size: 20, color: p.secondaryText),
-                ],
-              ),
+                ),
+              ],
             ),
+          ),
+          _Group(
+            children: [
+              _Row(
+                title: '服务器',
+                value: '${im.account.host}:${im.account.port}',
+              ),
+              _Row(
+                title: '连接状态',
+                value: switch (im.status) {
+                  ImStatus.online => '已连接',
+                  ImStatus.connecting => '连接中',
+                  ImStatus.authenticating => '鉴权中',
+                  ImStatus.offline => '未连接',
+                },
+              ),
+              _Row(
+                title: '证书指纹',
+                value: '查看',
+                onTap: () => _showFingerprint(context, im),
+              ),
+            ],
           ),
           _Group(
             children: [
@@ -104,8 +130,22 @@ class MineScreen extends StatelessWidget {
           _Group(
             children: [
               _Row(
+                title: '会话与联系人',
+                value:
+                    '${store.contacts.length} 联系人 · ${store.conversations.length} 会话',
+              ),
+              _Row(
                 title: '版本',
                 value: '${AppVersion.versionName} (${AppVersion.versionCode})',
+              ),
+            ],
+          ),
+          _Group(
+            children: [
+              _Row(
+                title: '退出登录',
+                danger: true,
+                onTap: () => _logout(context, im),
               ),
             ],
           ),
@@ -114,41 +154,53 @@ class MineScreen extends StatelessWidget {
     );
   }
 
-  Future<void> _editNickname(
-    BuildContext context,
-    SettingsController settings,
-  ) async {
-    final controller = TextEditingController(text: settings.nickname);
-    final ok = await showDialog<bool>(
+  Future<void> _showFingerprint(BuildContext context, ImClient im) async {
+    final p = context.tg;
+    await showDialog<void>(
       context: context,
-      builder: (dialogContext) {
-        final p = dialogContext.tg;
-        return AlertDialog(
-          backgroundColor: p.surface,
-          title: Text('修改昵称', style: TextStyle(color: p.primaryText)),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            maxLength: 20,
-            style: TextStyle(color: p.primaryText),
-            decoration: const InputDecoration(hintText: '输入昵称'),
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: p.surface,
+        title: Text('服务器证书指纹', style: TextStyle(color: p.primaryText)),
+        content: SelectableText(
+          im.certificate ?? '尚未建立过 TLS 连接',
+          style: TextStyle(
+            color: p.secondaryText,
+            fontSize: 12,
+            fontFamily: 'monospace',
+            height: 1.6,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: Text('取消', style: TextStyle(color: p.secondaryText)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: Text('保存', style: TextStyle(color: p.accent)),
-            ),
-          ],
-        );
-      },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text('关闭', style: TextStyle(color: p.accent)),
+          ),
+        ],
+      ),
     );
-    final name = controller.text.trim();
-    controller.dispose();
-    if (ok == true) await settings.setNickname(name);
+  }
+
+  Future<void> _logout(BuildContext context, ImClient im) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: dialogContext.tg.surface,
+        title: Text('退出登录', style: TextStyle(color: dialogContext.tg.primaryText)),
+        content: const Text('本地聊天记录会保留，下次登录后可继续同步。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text('取消',
+                style: TextStyle(color: dialogContext.tg.secondaryText)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text('退出', style: TextStyle(color: dialogContext.tg.danger)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await im.logout();
   }
 
   Future<void> _pickTheme(
@@ -226,11 +278,17 @@ class _Group extends StatelessWidget {
 }
 
 class _Row extends StatelessWidget {
-  const _Row({required this.title, this.value, this.onTap});
+  const _Row({
+    required this.title,
+    this.value,
+    this.onTap,
+    this.danger = false,
+  });
 
   final String title;
   final String? value;
   final VoidCallback? onTap;
+  final bool danger;
 
   @override
   Widget build(BuildContext context) {
@@ -244,17 +302,30 @@ class _Row extends StatelessWidget {
             Expanded(
               child: Text(
                 title,
-                style: TextStyle(color: p.primaryText, fontSize: 15),
+                style: TextStyle(
+                  color: danger ? p.danger : p.primaryText,
+                  fontSize: 15,
+                ),
               ),
             ),
             if (value != null)
-              Text(
-                value!,
-                style: TextStyle(color: p.secondaryText, fontSize: 14),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 190),
+                child: Text(
+                  value!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: TextStyle(color: p.secondaryText, fontSize: 14),
+                ),
               ),
             if (onTap != null) ...[
               const SizedBox(width: 4),
-              Icon(Icons.chevron_right, size: 18, color: p.secondaryText),
+              Icon(
+                Icons.chevron_right,
+                size: 18,
+                color: danger ? p.danger : p.secondaryText,
+              ),
             ],
           ],
         ),

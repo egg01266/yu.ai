@@ -38,7 +38,8 @@ dependencies:
   hive: ^2.2.3
   hive_flutter: ^1.1.0
   path_provider: ^2.1.4
-  # 网络
+  # 网络 / 校验（证书指纹、文件 SHA-256）
+  crypto: ^3.0.3
   dio: ^5.7.0
   url_launcher: ^6.3.2
   # 聊天附件（选图 / 选视频）

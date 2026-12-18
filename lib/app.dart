@@ -5,19 +5,23 @@ import 'core/ui/crash_guard.dart';
 import 'core/ui/system_bars.dart';
 import 'core/ui/tg_app_theme.dart';
 import 'core/ui/tg_theme.dart';
+import 'features/login/login_screen.dart';
 import 'features/main/main_shell.dart';
 import 'state/chat_store.dart';
+import 'state/im_client.dart';
 import 'state/settings_controller.dart';
 
-/// 应用根组件。
+/// 应用根组件：未登录显示登录页，登录成功进入主框架。
 class ImApp extends StatelessWidget {
   final SettingsController settings;
   final ChatStore store;
+  final ImClient im;
 
   const ImApp({
     super.key,
     required this.settings,
     required this.store,
+    required this.im,
   });
 
   @override
@@ -26,8 +30,8 @@ class ImApp extends StatelessWidget {
       providers: [
         ChangeNotifierProvider.value(value: settings),
         ChangeNotifierProvider.value(value: store),
+        ChangeNotifierProvider.value(value: im),
       ],
-      // 崩溃页点「重载界面」时整棵树重建，回到初始页面。
       child: Consumer<SettingsController>(
         builder: (context, s, _) => ValueListenableBuilder<int>(
           valueListenable: CrashGuard.epoch,
@@ -39,7 +43,6 @@ class ImApp extends StatelessWidget {
             theme: TgAppTheme.light(),
             darkTheme: TgAppTheme.dark(),
             themeMode: s.themeMode,
-            // 把当前明暗对应的调色板下发给所有路由（含 push 出来的页面）。
             builder: (context, child) {
               final isDark = Theme.of(context).brightness == Brightness.dark;
               return TgTheme(
@@ -47,10 +50,20 @@ class ImApp extends StatelessWidget {
                 child: child ?? const SizedBox.shrink(),
               );
             },
-            home: const SystemBars(child: MainShell()),
+            home: const SystemBars(child: _Gate()),
           ),
         ),
       ),
     );
+  }
+}
+
+class _Gate extends StatelessWidget {
+  const _Gate();
+
+  @override
+  Widget build(BuildContext context) {
+    final online = context.select<ImClient, bool>((im) => im.online);
+    return online ? const MainShell() : const LoginScreen();
   }
 }

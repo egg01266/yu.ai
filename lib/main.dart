@@ -4,9 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app.dart';
+import 'core/net/oct_client.dart';
 import 'core/storage/app_database.dart';
 import 'core/ui/crash_guard.dart';
+import 'features/login/cert_trust.dart';
 import 'state/chat_store.dart';
+import 'state/im_client.dart';
 import 'state/settings_controller.dart';
 
 Future<void> main() async {
@@ -40,5 +43,26 @@ Future<void> _boot() async {
   final store = ChatStore();
   await store.load();
 
-  runApp(ImApp(settings: settings, store: store));
+  final im = ImClient(
+    store: store,
+    onTrustCertificate: askCertificateTrust,
+  );
+  await im.init();
+
+  runApp(ImApp(settings: settings, store: store, im: im));
+
+  // 有 session token 时静默尝试恢复登录；失败就停在登录页。
+  if (im.account.canResume) {
+    unawaited(_tryResume(im));
+  }
+}
+
+Future<void> _tryResume(ImClient im) async {
+  try {
+    await im.resume();
+  } on OctProtocolException catch (e) {
+    debugPrint('[auth] 自动登录失败：${e.message}');
+  } catch (e) {
+    debugPrint('[auth] 自动登录失败：$e');
+  }
 }

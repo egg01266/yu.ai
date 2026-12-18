@@ -54,24 +54,39 @@ class HomeScreen extends StatelessWidget {
                 padding: const EdgeInsets.only(left: 84),
                 child: Container(height: 0.5, color: p.divider),
               ),
-              itemBuilder: (context, i) => _ConversationRow(
-                conversation: conversations[i],
-                title: store.titleOf(conversations[i]),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) =>
-                        ChatScreen(conversationId: conversations[i].id),
+              itemBuilder: (context, i) {
+                final conversation = conversations[i];
+                final contact = conversation.isGroup
+                    ? null
+                    : store.contactOf(conversation.peerUid);
+                return _ConversationRow(
+                  conversation: conversation,
+                  title: store.titleOf(conversation),
+                  subtitle: contact == null
+                      ? null
+                      : (contact.isFriend ? '好友' : '陌生人'),
+                  online: contact?.online ?? false,
+                  showOnline: contact != null,
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => ChatScreen(
+                        conversationId: conversation.id,
+                      ),
+                    ),
                   ),
-                ),
-              ),
+                );
+              },
             ),
     );
   }
 
   Future<void> _startChat(BuildContext context) async {
     final store = context.read<ChatStore>();
-    if (store.contacts.isEmpty) {
-      _toast(context, '通讯录还是空的，先去「通讯录」添加联系人');
+    final friends = store.friends;
+    if (friends.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('还没有好友，先去「通讯录」加好友')),
+      );
       return;
     }
     final picked = await showModalBottomSheet<Contact>(
@@ -96,7 +111,7 @@ class HomeScreen extends StatelessWidget {
             const SizedBox(height: 8),
             ListTile(
               title: Text(
-                '选择联系人',
+                '选择好友',
                 style: TextStyle(
                   color: sheetContext.tg.primaryText,
                   fontWeight: FontWeight.w600,
@@ -107,15 +122,16 @@ class HomeScreen extends StatelessWidget {
               child: ListView(
                 shrinkWrap: true,
                 children: [
-                  for (final c in store.contacts)
+                  for (final c in friends)
                     ListTile(
                       leading: TgAvatar(
-                        name: c.name,
+                        name: c.displayName,
                         size: 40,
                         colorSeed: c.seed,
+                        showOnline: c.online,
                       ),
                       title: Text(
-                        c.name,
+                        c.displayName,
                         style: TextStyle(color: sheetContext.tg.primaryText),
                       ),
                       onTap: () => Navigator.of(sheetContext).pop(c),
@@ -129,7 +145,7 @@ class HomeScreen extends StatelessWidget {
       ),
     );
     if (picked == null || !context.mounted) return;
-    final conversation = await store.openWith(picked);
+    final conversation = store.ensureDm(picked.uid);
     if (!context.mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
@@ -139,33 +155,29 @@ class HomeScreen extends StatelessWidget {
   }
 }
 
-void _toast(BuildContext context, String message) {
-  ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(
-      SnackBar(
-        content: Text(message),
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
-      ),
-    );
-}
-
 class _ConversationRow extends StatelessWidget {
   const _ConversationRow({
     required this.conversation,
     required this.title,
     required this.onTap,
+    this.subtitle,
+    this.online = false,
+    this.showOnline = false,
   });
 
   final Conversation conversation;
   final String title;
+  final String? subtitle;
+  final bool online;
+  final bool showOnline;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final p = context.tg;
     final hasUnread = conversation.unread > 0;
+    final preview = conversation.lastPreview;
+
     return InkWell(
       onTap: onTap,
       child: SizedBox(
@@ -174,7 +186,34 @@ class _ConversationRow extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Row(
             children: [
-              TgAvatar(name: title, size: TgSize.avatar),
+              Stack(
+                children: [
+                  TgAvatar(
+                    name: title,
+                    size: TgSize.avatar,
+                    showOnline: showOnline && online,
+                  ),
+                  if (conversation.isGroup)
+                    Positioned(
+                      right: 0,
+                      bottom: 0,
+                      child: Container(
+                        width: 20,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          color: p.accent,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: p.background, width: 2),
+                        ),
+                        child: const Icon(
+                          Icons.groups,
+                          size: 11,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -191,8 +230,9 @@ class _ConversationRow extends StatelessWidget {
                             style: TextStyle(
                               color: p.primaryText,
                               fontSize: 16,
-                              fontWeight:
-                                  hasUnread ? FontWeight.w600 : FontWeight.w500,
+                              fontWeight: hasUnread
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
                             ),
                           ),
                         ),
@@ -212,9 +252,9 @@ class _ConversationRow extends StatelessWidget {
                       children: [
                         Expanded(
                           child: Text(
-                            conversation.lastPreview.isEmpty
-                                ? '还没有消息'
-                                : conversation.lastPreview,
+                            preview.isEmpty
+                                ? (subtitle ?? '还没有消息')
+                                : preview,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -292,7 +332,7 @@ class _EmptyState extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            '先去通讯录添加联系人，再开始聊天',
+            '去通讯录加好友，或新建一个群聊',
             style: TextStyle(color: p.secondaryText, fontSize: 14),
           ),
           const SizedBox(height: 18),

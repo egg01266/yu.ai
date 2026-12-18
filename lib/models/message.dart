@@ -1,24 +1,52 @@
 /// 消息类型。
-enum MessageKind { text, image }
+enum MessageKind { text, image, file }
 
-/// 发送状态（本地先落库，网络层接上后再更新）。
-enum DeliveryState { sending, sent, failed }
+/// 发送状态。
+enum DeliveryState {
+  /// 本机正在发 / 等 ack。
+  sending,
 
-/// 一条聊天消息。
+  /// 服务端已确认（或收到的消息）。
+  sent,
+
+  /// 发出失败。
+  failed,
+
+  /// 服务端已写入离线队列，等对方上线。
+  queued,
+}
+
+/// 一条消息。
 class Message {
   final String id;
 
-  /// true 表示自己发出的，false 表示对方发来的。
+  /// 协议层 `msg_id`：去重、离线补发、历史回放都靠它。
+  String msgId;
+
+  /// true 表示自己发出的。
   final bool outgoing;
 
   final MessageKind kind;
 
-  /// 文本内容；图片消息里存本地文件路径。
+  /// 文本；图片 / 文件消息里是本地路径。
   String content;
 
-  final int timestampMs;
+  int timestampMs;
 
   DeliveryState state;
+
+  /// 收到的帧带 `queued:true` 表示离线补发或历史回放。
+  bool queued;
+
+  /// 协议版本：1 普通，2 端到端加密信封。
+  int v;
+
+  /// 附件元数据（file_id、文件名、大小、mime、sha256）。
+  String? fileId;
+  String? fileName;
+  int? fileSize;
+  String? mime;
+  String? sha256;
 
   Message({
     required this.id,
@@ -26,22 +54,68 @@ class Message {
     required this.kind,
     required this.content,
     required this.timestampMs,
+    this.msgId = '',
     this.state = DeliveryState.sent,
+    this.queued = false,
+    this.v = 1,
+    this.fileId,
+    this.fileName,
+    this.fileSize,
+    this.mime,
+    this.sha256,
   });
 
   DateTime get time => DateTime.fromMillisecondsSinceEpoch(timestampMs);
 
+  Message copyWith({
+    String? msgId,
+    String? content,
+    DeliveryState? state,
+    bool? queued,
+    int? timestampMs,
+    String? fileId,
+    String? fileName,
+    int? fileSize,
+    String? mime,
+    String? sha256,
+  }) =>
+      Message(
+        id: id,
+        msgId: msgId ?? this.msgId,
+        outgoing: outgoing,
+        kind: kind,
+        content: content ?? this.content,
+        timestampMs: timestampMs ?? this.timestampMs,
+        state: state ?? this.state,
+        queued: queued ?? this.queued,
+        v: v,
+        fileId: fileId ?? this.fileId,
+        fileName: fileName ?? this.fileName,
+        fileSize: fileSize ?? this.fileSize,
+        mime: mime ?? this.mime,
+        sha256: sha256 ?? this.sha256,
+      );
+
   Map<String, dynamic> toMap() => {
         'id': id,
+        'msgId': msgId,
         'outgoing': outgoing,
         'kind': kind.name,
         'content': content,
         'timestampMs': timestampMs,
         'state': state.name,
+        'queued': queued,
+        'v': v,
+        'fileId': fileId,
+        'fileName': fileName,
+        'fileSize': fileSize,
+        'mime': mime,
+        'sha256': sha256,
       };
 
   factory Message.fromMap(Map<String, dynamic> m) => Message(
         id: m['id'] as String,
+        msgId: (m['msgId'] as String?) ?? '',
         outgoing: (m['outgoing'] as bool?) ?? false,
         kind: MessageKind.values.firstWhere(
           (k) => k.name == m['kind'],
@@ -53,5 +127,12 @@ class Message {
           (s) => s.name == m['state'],
           orElse: () => DeliveryState.sent,
         ),
+        queued: (m['queued'] as bool?) ?? false,
+        v: (m['v'] as num?)?.toInt() ?? 1,
+        fileId: m['fileId'] as String?,
+        fileName: m['fileName'] as String?,
+        fileSize: (m['fileSize'] as num?)?.toInt(),
+        mime: m['mime'] as String?,
+        sha256: m['sha256'] as String?,
       );
 }

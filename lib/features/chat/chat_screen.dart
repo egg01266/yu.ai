@@ -1,12 +1,18 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/media/media_store.dart';
+import '../../core/net/frames.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
+import '../../models/conversation.dart';
 import '../../models/message.dart';
 import '../../state/chat_store.dart';
+import '../../state/im_client.dart';
 
-/// 一对一聊天页。
+/// 一对一 / 群聊聊天页。
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.conversationId});
 
@@ -21,20 +27,24 @@ class _ChatScreenState extends State<ChatScreen> {
   final ScrollController _scroll = ScrollController();
 
   bool _canSend = false;
+  bool _sendingFile = false;
 
   @override
   void initState() {
     super.initState();
     _input.addListener(_onInputChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      context.read<ChatStore>().markRead(widget.conversationId);
-      _jumpToBottom();
-    });
+    final im = context.read<ImClient>();
+    im.activeConversationId = widget.conversationId;
+    context.read<ChatStore>().markRead(widget.conversationId);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
   }
 
   @override
   void dispose() {
+    final im = context.read<ImClient>();
+    if (im.activeConversationId == widget.conversationId) {
+      im.activeConversationId = null;
+    }
     _input
       ..removeListener(_onInputChanged)
       ..dispose();
@@ -52,13 +62,72 @@ class _ChatScreenState extends State<ChatScreen> {
     _scroll.jumpTo(_scroll.position.maxScrollExtent);
   }
 
+  void _toast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty) return;
+    final error = validateText(text);
+    if (error != null) {
+      _toast(error);
+      return;
+    }
     _input.clear();
-    await context.read<ChatStore>().sendText(widget.conversationId, text);
-    if (!mounted) return;
+    try {
+      await context.read<ImClient>().sendText(widget.conversationId, text);
+    } on OctProtocolException catch (e) {
+      _toast(e.message);
+    } catch (e) {
+      _toast('发送失败：$e');
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
+  }
+
+  Future<void> _pickAndSend() async {
+    if (_sendingFile) return;
+    final picked = await MediaStore.pick(MediaKind.image);
+    if (picked == null) return;
+    setState(() => _sendingFile = true);
+    try {
+      await context.read<ImClient>().sendFile(
+            widget.conversationId,
+            File(picked.path),
+            fileName: picked.path.split(RegExp(r'[\\/]')).last,
+            mime: picked.mime,
+          );
+      _toast('已上传');
+    } on OctProtocolException catch (e) {
+      _toast(e.message);
+    } catch (e) {
+      _toast('发送失败：$e');
+    } finally {
+      if (mounted) setState(() => _sendingFile = false);
+    }
+  }
+
+  Future<void> _download(Message message) async {
+    try {
+      await context.read<ImClient>().downloadAttachment(
+            widget.conversationId,
+            message,
+          );
+      _toast('已下载');
+    } on OctProtocolException catch (e) {
+      _toast(e.message);
+    } catch (e) {
+      _toast('下载失败：$e');
+    }
   }
 
   @override
@@ -66,10 +135,18 @@ class _ChatScreenState extends State<ChatScreen> {
     final p = context.tg;
     final store = context.watch<ChatStore>();
     final conversation = store.conversationOf(widget.conversationId);
-    final contact = conversation == null
+    final isGroup = conversation?.isGroup ?? false;
+    final contact = conversation == null || isGroup
         ? null
-        : store.contactOf(conversation.contactId);
-    final title = contact?.name ?? '聊天';
+        : store.contactOf(conversation.peerUid);
+    final title = conversation == null ? '聊天' : store.titleOf(conversation);
+    final subtitle = isGroup
+        ? '${store.groupOf(conversation!.groupId)?.members ?? 0} 人'
+        : (contact == null
+            ? ''
+            : (contact.isFriend
+                ? (contact.online ? '在线' : '好友')
+                : '陌生人 · 仅文本'));
     final messages = store.messagesOf(widget.conversationId);
 
     return Scaffold(
@@ -85,7 +162,12 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         title: Row(
           children: [
-            TgAvatar(name: title, size: 36, colorSeed: contact?.seed),
+            TgAvatar(
+              name: title,
+              size: 36,
+              colorSeed: contact?.seed,
+              showOnline: contact != null && contact.online,
+            ),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -102,9 +184,9 @@ class _ChatScreenState extends State<ChatScreen> {
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  if ((contact?.note ?? '').isNotEmpty)
+                  if (subtitle.isNotEmpty)
                     Text(
-                      contact!.note,
+                      subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: p.secondaryText, fontSize: 12),
@@ -141,7 +223,6 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _buildMessageList(List<Message> messages) {
-    // 把「日期胶囊」和消息摊平成一个可直接建列表的行数组。
     final rows = <Widget>[];
     DateTime? lastDay;
     for (final message in messages) {
@@ -154,7 +235,10 @@ class _ChatScreenState extends State<ChatScreen> {
         rows.add(TgChip(text: TgTime.dateChip(message.time)));
         lastDay = day;
       }
-      rows.add(_Bubble(message: message));
+      rows.add(_Bubble(
+        message: message,
+        onDownload: () => _download(message),
+      ));
     }
 
     return ListView.builder(
@@ -175,10 +259,24 @@ class _ChatScreenState extends State<ChatScreen> {
       child: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+          padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
+              IconButton(
+                onPressed: _sendingFile ? null : _pickAndSend,
+                icon: _sendingFile
+                    ? SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: p.secondaryText,
+                        ),
+                      )
+                    : Icon(Icons.image_outlined, color: p.secondaryText),
+                tooltip: '发送图片',
+              ),
               Expanded(
                 child: Container(
                   constraints: const BoxConstraints(minHeight: 40),
@@ -191,7 +289,6 @@ class _ChatScreenState extends State<ChatScreen> {
                     controller: _input,
                     minLines: 1,
                     maxLines: 5,
-                    textInputAction: TextInputAction.newline,
                     style: TextStyle(color: p.primaryText, fontSize: 15),
                     decoration: InputDecoration(
                       isDense: true,
@@ -230,7 +327,10 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _showActions(BuildContext context) async {
     final p = context.tg;
-    final confirmed = await showModalBottomSheet<bool>(
+    final conversation = context.read<ChatStore>().conversationOf(
+          widget.conversationId,
+        );
+    final action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: p.surface,
       shape: const RoundedRectangleBorder(
@@ -247,29 +347,50 @@ class _ChatScreenState extends State<ChatScreen> {
                 '清空聊天记录',
                 style: TextStyle(color: sheetContext.tg.danger),
               ),
-              onTap: () => Navigator.of(sheetContext).pop(true),
+              onTap: () => Navigator.of(sheetContext).pop('clear'),
             ),
+            if (conversation?.isGroup == true)
+              ListTile(
+                leading: Icon(Icons.logout, color: sheetContext.tg.danger),
+                title: Text(
+                  '退出群聊',
+                  style: TextStyle(color: sheetContext.tg.danger),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('leave'),
+              ),
             ListTile(
               title: Text(
                 '取消',
                 style: TextStyle(color: sheetContext.tg.secondaryText),
               ),
-              onTap: () => Navigator.of(sheetContext).pop(false),
+              onTap: () => Navigator.of(sheetContext).pop(),
             ),
             const SizedBox(height: 8),
           ],
         ),
       ),
     );
-    if (confirmed != true || !mounted) return;
-    await context.read<ChatStore>().clearHistory(widget.conversationId);
+
+    if (!mounted) return;
+    if (action == 'clear') {
+      context.read<ChatStore>().clearHistory(widget.conversationId);
+    } else if (action == 'leave' && conversation != null) {
+      try {
+        await context.read<ImClient>().leaveGroup(conversation.groupId);
+        if (!mounted) return;
+        Navigator.of(context).maybePop();
+      } on OctProtocolException catch (e) {
+        _toast(e.message);
+      }
+    }
   }
 }
 
 class _Bubble extends StatelessWidget {
-  const _Bubble({required this.message});
+  const _Bubble({required this.message, required this.onDownload});
 
   final Message message;
+  final VoidCallback onDownload;
 
   @override
   Widget build(BuildContext context) {
@@ -283,7 +404,7 @@ class _Bubble extends StatelessWidget {
       alignment: out ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.fromLTRB(12, 8, 10, 6),
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
         constraints: BoxConstraints(
           maxWidth: MediaQuery.sizeOf(context).width * TgSize.maxBubbleFactor,
         ),
@@ -310,19 +431,139 @@ class _Bubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            Text(
-              message.content,
-              style: TextStyle(color: fg, fontSize: 15, height: 1.35),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              TgTime.clock(message.time),
-              style: TextStyle(color: timeColor, fontSize: 11, height: 1.2),
+            _content(context, fg),
+            const SizedBox(height: 3),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  TgTime.clock(message.time),
+                  style: TextStyle(color: timeColor, fontSize: 11, height: 1.2),
+                ),
+                if (out) ...[
+                  const SizedBox(width: 4),
+                  Icon(
+                    switch (message.state) {
+                      DeliveryState.sending => Icons.schedule,
+                      DeliveryState.queued => Icons.cloud_upload_outlined,
+                      DeliveryState.failed => Icons.error_outline,
+                      DeliveryState.sent => Icons.done,
+                    },
+                    size: 12,
+                    color: message.state == DeliveryState.failed
+                        ? p.danger
+                        : timeColor,
+                  ),
+                ],
+              ],
             ),
           ],
         ),
       ),
     );
+  }
+
+  Widget _content(BuildContext context, Color fg) {
+    final p = context.tg;
+    switch (message.kind) {
+      case MessageKind.text:
+        return Text(
+          message.content,
+          style: TextStyle(color: fg, fontSize: 15, height: 1.35),
+        );
+
+      case MessageKind.image:
+        final path = message.content;
+        final hasLocal = path.isNotEmpty && File(path).existsSync();
+        if (hasLocal) {
+          return ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.file(
+              File(path),
+              width: 200,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => _downloadTile(context, '图片'),
+            ),
+          );
+        }
+        return _downloadTile(context, '图片');
+
+      case MessageKind.file:
+        return InkWell(
+          onTap: onDownload,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            decoration: BoxDecoration(
+              color: p.surface.withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.insert_drive_file_outlined, size: 22, color: fg),
+                const SizedBox(width: 8),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 150),
+                      child: Text(
+                        message.fileName ?? '文件',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: fg, fontSize: 14),
+                      ),
+                    ),
+                    Text(
+                      _sizeLabel(message.fileSize ?? 0),
+                      style: TextStyle(
+                        color: fg.withValues(alpha: 0.7),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+    }
+  }
+
+  Widget _downloadTile(BuildContext context, String label) {
+    final p = context.tg;
+    return InkWell(
+      onTap: onDownload,
+      child: Container(
+        width: 180,
+        height: 120,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: p.surface.withValues(alpha: 0.5),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.download_outlined, size: 26, color: p.accent),
+            const SizedBox(height: 6),
+            Text(
+              '点击下载$label',
+              style: TextStyle(color: p.secondaryText, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static String _sizeLabel(int bytes) {
+    if (bytes <= 0) return '';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
   }
 }
 
