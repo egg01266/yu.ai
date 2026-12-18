@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -34,10 +35,14 @@ class CrashGuard {
   }
 
   /// 上报一个错误：记下来，并在界面上提示一次（同一时间只弹一个）。
+  ///
+  /// 网络类异常（切后台被系统掐断 socket、切网络、服务端断开）属于正常现象，
+  /// 只在日志里留痕，不弹「应用出了点问题」。
   static void report(Object error, StackTrace? stack, {String source = '应用出了点问题'}) {
     final text = _trim('$error\n${stack ?? ''}');
     lastError = text;
     debugPrint('[crash] $text');
+    if (_isNetworkError(error)) return;
     final nav = navigatorKey.currentState;
     if (nav == null || _dialogOpen || !nav.mounted) return;
     _dialogOpen = true;
@@ -45,6 +50,32 @@ class CrashGuard {
       context: nav.context,
       builder: (_) => _CrashDialog(title: source, details: text),
     ).whenComplete(() => _dialogOpen = false));
+  }
+
+  /// 连接层的错误（Socket / TLS / HTTP）不是程序 bug，用户只会在意「断线了」，
+  /// 这类线索由界面上的断线横幅负责，不该打断用户。
+  static bool _isNetworkError(Object error) {
+    if (error is SocketException ||
+        error is HandshakeException ||
+        error is TlsException ||
+        error is HttpException) {
+      return true;
+    }
+    final text = error.toString();
+    const marks = [
+      'SocketException',
+      'HandshakeException',
+      'TlsException',
+      'HttpException',
+      'Software caused connection abort',
+      'Connection reset by peer',
+      'Connection closed',
+      'Broken pipe',
+      'Connection refused',
+      'Network is unreachable',
+      'OS Error',
+    ];
+    return marks.any(text.contains);
   }
 
   /// 重载界面。

@@ -70,3 +70,8 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // FileProvider：下载的附件交给系统应用打开（原生侧 MainActivity 用到）。
+    implementation("androidx.core:core-ktx:1.13.1")
+}

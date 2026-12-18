@@ -8,7 +8,9 @@ import 'core/ui/tg_theme.dart';
 import 'features/login/login_screen.dart';
 import 'features/main/main_shell.dart';
 import 'state/chat_store.dart';
+import 'state/favorites_store.dart';
 import 'state/im_client.dart';
+import 'state/outbox.dart';
 import 'state/settings_controller.dart';
 
 /// 应用根组件：未登录显示登录页，登录成功进入主框架。
@@ -16,12 +18,16 @@ class ImApp extends StatelessWidget {
   final SettingsController settings;
   final ChatStore store;
   final ImClient im;
+  final Outbox outbox;
+  final FavoritesStore favorites;
 
   const ImApp({
     super.key,
     required this.settings,
     required this.store,
     required this.im,
+    required this.outbox,
+    required this.favorites,
   });
 
   @override
@@ -31,6 +37,8 @@ class ImApp extends StatelessWidget {
         ChangeNotifierProvider.value(value: settings),
         ChangeNotifierProvider.value(value: store),
         ChangeNotifierProvider.value(value: im),
+        ChangeNotifierProvider.value(value: outbox),
+        ChangeNotifierProvider.value(value: favorites),
       ],
       child: Consumer<SettingsController>(
         builder: (context, s, _) => ValueListenableBuilder<int>(

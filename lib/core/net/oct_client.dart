@@ -59,15 +59,37 @@ class OctClient {
     if (_state != OctConnState.idle && _state != OctConnState.closed) return;
     _state = OctConnState.connecting;
 
-    final socket = await SecureSocket.connect(
-      host,
-      port,
-      timeout: const Duration(seconds: 15),
-      // 先接受任何证书，紧接着用固定指纹校验；校验不过立即断开。
-      onBadCertificate: (_) => true,
-    );
+    final SecureSocket socket;
+    try {
+      socket = await SecureSocket.connect(
+        host,
+        port,
+        timeout: const Duration(seconds: 15),
+        // 先接受任何证书，紧接着用固定指纹校验；校验不过立即断开。
+        onBadCertificate: (_) => true,
+      );
+    } on SocketException catch (e) {
+      _state = OctConnState.closed;
+      throw OctProtocolException('连不上服务器：${e.osError?.message ?? e.message}');
+    } on HandshakeException catch (e) {
+      _state = OctConnState.closed;
+      throw OctProtocolException('TLS 握手失败：${e.message}');
+    } on TimeoutException {
+      _state = OctConnState.closed;
+      throw OctProtocolException('连接服务器超时');
+    } catch (e) {
+      _state = OctConnState.closed;
+      throw OctProtocolException('连接服务器失败：$e');
+    }
     socket.setOption(SocketOption.tcpNoDelay, true);
     _socket = socket;
+
+    // 写端出错（切后台被系统掐掉、切网络）不会走读端的 onError，而是从
+    // `done` 冒出来。这里必须接住，否则会变成未捕获异常弹崩溃框。
+    unawaited(socket.done.then(
+      (_) => _shutdown('连接已断开'),
+      onError: (Object e) => _shutdown('网络错误：${_brief(e)}'),
+    ));
 
     final cert = socket.peerCertificate;
     if (cert != null) {
@@ -99,7 +121,7 @@ class OctClient {
         .listen(
           _onLine,
           onDone: () => _shutdown('连接已断开'),
-          onError: (Object e) => _shutdown('网络错误：$e'),
+          onError: (Object e) => _shutdown('网络错误：${_brief(e)}'),
           cancelOnError: true,
         );
   }
@@ -115,7 +137,19 @@ class OctClient {
     // 未用字段直接不出现（协议字段都是 omitempty）。
     final clean = Map<String, dynamic>.from(frame)
       ..removeWhere((_, value) => value == null);
-    socket.add(OctFrames.encode(clean));
+    try {
+      socket.add(OctFrames.encode(clean));
+    } on SocketException catch (e) {
+      // 对端已经没了：把连接标记为断开，让上层去重连，不向上抛原始异常。
+      _shutdown('网络错误：${_brief(e)}');
+      throw OctProtocolException('连接已断开，正在重连');
+    } on TlsException catch (e) {
+      _shutdown('网络错误：${_brief(e)}');
+      throw OctProtocolException('连接已断开，正在重连');
+    } on StateError catch (e) {
+      _shutdown('网络错误：${_brief(e)}');
+      throw OctProtocolException('连接已断开，正在重连');
+    }
   }
 
   /// 发送带 `cid` 的请求并等待同 `cid` 的响应帧。
@@ -190,8 +224,10 @@ class OctClient {
     if (_state == OctConnState.closed) return;
     _state = OctConnState.closed;
     _idleTimer?.cancel();
-    _sub?.cancel();
+    _idleTimer = null;
+    final sub = _sub;
     _sub = null;
+    if (sub != null) unawaited(sub.cancel());
     _socket?.destroy();
     _socket = null;
     final error = OctProtocolException(reason);
@@ -202,10 +238,28 @@ class OctClient {
     if (!_pushes.isClosed) _pushes.add({'t': '_closed', 'error': reason});
   }
 
+  /// 系统错误信息很长（带 OS Error 号），日志和提示里只留一句能看懂的。
+  static String _brief(Object error) {
+    final text = error.toString();
+    if (text.contains('Software caused connection abort')) return '连接被系统中断';
+    if (text.contains('Connection reset')) return '连接被重置';
+    if (text.contains('Broken pipe')) return '连接已关闭';
+    if (text.contains('Connection closed')) return '连接已关闭';
+    return text.length > 120 ? '${text.substring(0, 120)}…' : text;
+  }
+
   Future<void> _hardClose() async {
     _idleTimer?.cancel();
-    await _sub?.cancel();
+    _idleTimer = null;
+    final sub = _sub;
     _sub = null;
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {
+        // 已经断开的流取消时报错无所谓。
+      }
+    }
     _socket?.destroy();
     _socket = null;
     _state = OctConnState.closed;

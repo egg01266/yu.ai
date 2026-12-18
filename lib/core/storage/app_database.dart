@@ -9,11 +9,15 @@ class AppDatabase {
   static const String boxConversations = 'conversations';
   static const String boxMessages = 'messages';
   static const String boxGroups = 'groups';
+  static const String boxFavorites = 'favorites';
+  static const String boxOutbox = 'outbox';
 
   late Box _contacts;
   late Box _conversations;
   late Box _messages;
   late Box _groups;
+  late Box _favorites;
+  late Box _outbox;
 
   Future<void> init() async {
     await Hive.initFlutter();
@@ -21,6 +25,8 @@ class AppDatabase {
     _conversations = await Hive.openBox(boxConversations);
     _messages = await Hive.openBox(boxMessages);
     _groups = await Hive.openBox(boxGroups);
+    _favorites = await Hive.openBox(boxFavorites);
+    _outbox = await Hive.openBox(boxOutbox);
   }
 
   Box get contacts => _contacts;
@@ -31,6 +37,12 @@ class AppDatabase {
 
   /// 群信息（群名 / 成员数 / 群主）。
   Box get groups => _groups;
+
+  /// 收藏的消息（本地，按条存）。
+  Box get favorites => _favorites;
+
+  /// 待发送队列：切后台 / 杀进程后重开还要接着发。
+  Box get outbox => _outbox;
 
   Future<void> put(Box box, String key, Map<String, dynamic> value) =>
       box.put(key, value);

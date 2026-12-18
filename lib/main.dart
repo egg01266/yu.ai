@@ -9,7 +9,9 @@ import 'core/storage/app_database.dart';
 import 'core/ui/crash_guard.dart';
 import 'features/login/cert_trust.dart';
 import 'state/chat_store.dart';
+import 'state/favorites_store.dart';
 import 'state/im_client.dart';
+import 'state/outbox.dart';
 import 'state/settings_controller.dart';
 
 Future<void> main() async {
@@ -43,13 +45,26 @@ Future<void> _boot() async {
   final store = ChatStore();
   await store.load();
 
+  final favorites = FavoritesStore();
+  await favorites.load();
+
   final im = ImClient(
     store: store,
     onTrustCertificate: askCertificateTrust,
   );
   await im.init();
+  im.attachLifecycle();
 
-  runApp(ImApp(settings: settings, store: store, im: im));
+  final outbox = Outbox(im: im, store: store);
+  await outbox.restore();
+
+  runApp(ImApp(
+    settings: settings,
+    store: store,
+    im: im,
+    outbox: outbox,
+    favorites: favorites,
+  ));
 
   // 有 session token 时静默尝试恢复登录；失败就停在登录页。
   if (im.account.canResume) {

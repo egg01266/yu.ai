@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_version.dart';
@@ -6,8 +7,10 @@ import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
 import '../../core/ui/update_dialog.dart';
 import '../../state/chat_store.dart';
+import '../../state/favorites_store.dart';
 import '../../state/im_client.dart';
 import '../../state/settings_controller.dart';
+import '../favorites/favorites_screen.dart';
 
 /// 我的：账号、服务器、主题、更新。
 class MineScreen extends StatelessWidget {
@@ -19,6 +22,7 @@ class MineScreen extends StatelessWidget {
     final settings = context.watch<SettingsController>();
     final store = context.watch<ChatStore>();
     final im = context.watch<ImClient>();
+    final favorites = context.watch<FavoritesStore>();
 
     return Scaffold(
       backgroundColor: p.background,
@@ -106,6 +110,22 @@ class MineScreen extends StatelessWidget {
                 title: '证书指纹',
                 value: '查看',
                 onTap: () => _showFingerprint(context, im),
+              ),
+            ],
+          ),
+          _Group(
+            children: [
+              _Row(
+                title: '收藏',
+                value: '${favorites.items.length} 条',
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const FavoritesScreen()),
+                ),
+              ),
+              _Row(
+                title: '聊天背景图',
+                value: settings.hasChatWallpaper ? '已设置' : '默认',
+                onTap: () => _pickWallpaper(context, settings),
               ),
             ],
           ),
@@ -200,6 +220,61 @@ class MineScreen extends StatelessWidget {
       ),
     );
     if (confirmed == true) await im.logout();
+  }
+
+  Future<void> _pickWallpaper(
+    BuildContext context,
+    SettingsController settings,
+  ) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: context.tg.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            ListTile(
+              leading: Icon(Icons.image_outlined, color: sheetContext.tg.accent),
+              title: Text(
+                '从相册选择',
+                style: TextStyle(color: sheetContext.tg.primaryText),
+              ),
+              onTap: () => Navigator.of(sheetContext).pop('pick'),
+            ),
+            if (settings.hasChatWallpaper)
+              ListTile(
+                leading:
+                    Icon(Icons.restart_alt, color: sheetContext.tg.danger),
+                title: Text(
+                  '恢复默认背景',
+                  style: TextStyle(color: sheetContext.tg.danger),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('clear'),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (action == null || !context.mounted) return;
+
+    if (action == 'clear') {
+      await settings.clearChatWallpaper();
+      return;
+    }
+
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.image,
+      allowMultiple: false,
+      withData: false,
+    );
+    final path = picked?.files.single.path;
+    if (path == null || path.isEmpty) return;
+    await settings.setChatWallpaper(path);
   }
 
   Future<void> _pickTheme(

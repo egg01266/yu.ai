@@ -420,7 +420,8 @@ class ChatStore extends ChangeNotifier {
   }
 
   /// 文件下载完成后把本地路径写回消息。
-  void setMessagePath(String conversationId, String msgId, String path) {    final list = _messages[conversationId];
+  void setMessagePath(String conversationId, String msgId, String path) {
+    final list = _messages[conversationId];
     if (list == null) return;
     for (final message in list) {
       if (message.msgId == msgId) {
@@ -430,6 +431,55 @@ class ChatStore extends ChangeNotifier {
         return;
       }
     }
+  }
+
+  /// 上传 / 下载进度（只影响气泡上的百分比，不落库）。
+  void setMessageProgress(String conversationId, String msgId, double value) {
+    final list = _messages[conversationId];
+    if (list == null) return;
+    for (final message in list) {
+      if (message.msgId == msgId) {
+        message.progress = value.clamp(0, 1).toDouble();
+        notifyListeners();
+        return;
+      }
+    }
+  }
+
+  Message? messageOf(String conversationId, String msgId) {
+    final list = _messages[conversationId];
+    if (list == null) return null;
+    for (final message in list) {
+      if (message.msgId == msgId) return message;
+    }
+    return null;
+  }
+
+  /// 本地删除若干条消息（只影响本机，不通知服务端）。
+  void deleteMessages(String conversationId, Set<String> msgIds) {
+    final list = _messages[conversationId];
+    if (list == null || msgIds.isEmpty) return;
+    list.removeWhere((m) => msgIds.contains(m.msgId) || msgIds.contains(m.id));
+
+    final conversation = _conversations[conversationId];
+    if (conversation != null) {
+      if (list.isEmpty) {
+        conversation
+          ..lastPreview = ''
+          ..lastTimestampMs = 0;
+      } else {
+        final last = list.last;
+        conversation
+          ..lastPreview = _previewOf(last)
+          ..lastTimestampMs = last.timestampMs;
+      }
+      AppDatabase.instance.conversations.put(
+        conversationId,
+        conversation.toMap(),
+      );
+    }
+    _persistMessages(conversationId);
+    notifyListeners();
   }
 
   void _persistMessages(String conversationId) {
@@ -443,6 +493,7 @@ class ChatStore extends ChangeNotifier {
   static String _previewOf(Message message) => switch (message.kind) {
         MessageKind.text => message.content,
         MessageKind.image => '[图片]',
+        MessageKind.video => '[视频]',
         MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
       };
 }

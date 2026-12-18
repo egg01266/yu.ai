@@ -1,13 +1,20 @@
 package io.github.egg012ks.yu.ai
 
+import android.content.ContentValues
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     private val channelName = "yu.ai/channel"
@@ -40,8 +47,91 @@ class MainActivity : FlutterActivity() {
                         Handler(Looper.getMainLooper()).post { moveTaskToBack(true) }
                         result.success(true)
                     }
+                    // 附件落到系统「下载」目录：Android 10+ 走 MediaStore，老系统直接写公共目录。
+                    "saveToDownloads" -> {
+                        val path = call.argument<String>("path")
+                        val name = call.argument<String>("fileName") ?: "file"
+                        val mime = call.argument<String>("mime") ?: "application/octet-stream"
+                        if (path.isNullOrEmpty()) {
+                            result.error("BAD_PATH", "path 为空", null)
+                        } else {
+                            Thread {
+                                try {
+                                    val where = saveToDownloads(path, name, mime)
+                                    Handler(Looper.getMainLooper()).post { result.success(where) }
+                                } catch (e: Exception) {
+                                    Handler(Looper.getMainLooper()).post {
+                                        result.error("SAVE_FAILED", e.message ?: "保存失败", null)
+                                    }
+                                }
+                            }.start()
+                        }
+                    }
+                    // 用系统里注册了这类文件的 App 打开（视频播放器、PDF 阅读器等）。
+                    "openFile" -> {
+                        val path = call.argument<String>("path")
+                        val mime = call.argument<String>("mime") ?: "*/*"
+                        if (path.isNullOrEmpty()) {
+                            result.error("BAD_PATH", "path 为空", null)
+                        } else {
+                            try {
+                                result.success(openLocalFile(path, mime))
+                            } catch (e: Exception) {
+                                result.error("OPEN_FAILED", e.message ?: "打开失败", null)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun saveToDownloads(srcPath: String, displayName: String, mime: String): String {
+        val src = File(srcPath)
+        if (!src.exists()) throw IllegalStateException("文件不存在")
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法创建下载文件")
+            resolver.openOutputStream(uri)?.use { out ->
+                src.inputStream().use { it.copyTo(out) }
+            } ?: throw IllegalStateException("无法写入下载文件")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            return "下载/$displayName"
+        }
+
+        @Suppress("DEPRECATION")
+        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (!dir.exists()) dir.mkdirs()
+        val dst = File(dir, displayName)
+        src.copyTo(dst, overwrite = true)
+        MediaScannerConnection.scanFile(
+            applicationContext,
+            arrayOf(dst.absolutePath),
+            arrayOf(mime),
+            null,
+        )
+        return dst.absolutePath
+    }
+
+    private fun openLocalFile(path: String, mime: String): Boolean {
+        val file = File(path)
+        if (!file.exists()) throw IllegalStateException("文件不存在")
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime.ifEmpty { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+        return true
     }
 }

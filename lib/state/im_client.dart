@@ -1,11 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../core/net/file_transfer.dart';
-import '../core/net/frames.dart';
 import '../core/net/oct_client.dart';
 import '../models/chat_group.dart';
 import '../models/conversation.dart';
@@ -45,6 +44,62 @@ class ImClient extends ChangeNotifier {
   bool _guest = false;
   final List<int> _offlineIds = [];
   Timer? _offlineAckTimer;
+
+  /// 用户还处于「已登录，希望保持在线」的状态；主动退出时置 false。
+  bool _wantOnline = false;
+  Timer? _retryTimer;
+  int _retryAttempt = 0;
+  AppLifecycleListener? _lifecycle;
+
+  /// 回到前台时如果掉线了就顺手重连（切后台被系统掐断 socket 很常见）。
+  void attachLifecycle() {
+    _lifecycle ??= AppLifecycleListener(onResume: _onAppResume);
+  }
+
+  void _onAppResume() {
+    if (!_wantOnline || online) return;
+    unawaited(ensureOnline().catchError((Object e) {
+      debugPrint('[net] 回前台重连失败：$e');
+    }));
+  }
+
+  /// 保证在线：已在线直接返回，否则用 session 重连。失败会抛出。
+  Future<void> ensureOnline() async {
+    if (online) return;
+    if (!account.canResume) throw OctProtocolException('登录已失效，请重新登录');
+    await resume();
+  }
+
+  /// 掉线后按 1s / 2s / 4s … 最多 30s 的间隔自动重连。
+  void _scheduleReconnect() {
+    if (!_wantOnline || !account.canResume) return;
+    if (_retryTimer != null || status == ImStatus.connecting) return;
+    final seconds = switch (_retryAttempt) {
+      0 => 1,
+      1 => 2,
+      2 => 4,
+      3 => 8,
+      4 => 15,
+      _ => 30,
+    };
+    _retryTimer = Timer(Duration(seconds: seconds), () async {
+      _retryTimer = null;
+      if (!_wantOnline || online) return;
+      _retryAttempt++;
+      try {
+        await resume();
+        _retryAttempt = 0;
+      } catch (e) {
+        debugPrint('[net] 自动重连失败：$e');
+        _scheduleReconnect();
+      }
+    });
+  }
+
+  void _cancelReconnect() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
 
   bool get isGuest => _guest;
   bool get online => status == ImStatus.online;
@@ -138,7 +193,7 @@ class ImClient extends ChangeNotifier {
     required String inviteToken,
     required Map<String, dynamic> hello,
   }) async {
-    await disconnect(keepAccount: true);
+    await _teardown();
     _guest = guest;
     account
       ..host = host
@@ -216,7 +271,6 @@ class ImClient extends ChangeNotifier {
       rethrow;
     }
   }
-
   void _applyWelcome(Map<String, dynamic> welcome, {required bool guest}) {
     final self = (welcome['self'] as Map?)?.cast<String, dynamic>() ?? {};
     account
@@ -266,6 +320,9 @@ class ImClient extends ChangeNotifier {
     }
 
     status = ImStatus.online;
+    _wantOnline = true;
+    _retryAttempt = 0;
+    _cancelReconnect();
     notifyListeners();
   }
 
@@ -360,6 +417,8 @@ class ImClient extends ChangeNotifier {
         lastError = (frame['error'] as String?) ?? '连接已断开';
         status = ImStatus.offline;
         notifyListeners();
+        // 掉线不是用户操作：悄悄按退避间隔重连，界面上只显示断线横幅。
+        _scheduleReconnect();
         break;
 
       default:
@@ -478,14 +537,18 @@ class ImClient extends ChangeNotifier {
     }
 
     final now = DateTime.now().millisecondsSinceEpoch;
-    final isImage = mime.toLowerCase().startsWith('image/');
+    final lower = mime.toLowerCase();
+    final isImage = lower.startsWith('image/');
+    final isVideo = lower.startsWith('video/');
     store.addMessage(
       conversation.id,
       Message(
         id: fileId,
         msgId: 'file:$fileId',
         outgoing: owner == account.uid,
-        kind: isImage ? MessageKind.image : MessageKind.file,
+        kind: isImage
+            ? MessageKind.image
+            : (isVideo ? MessageKind.video : MessageKind.file),
         content: '',
         timestampMs: now,
         fileId: fileId,
@@ -494,7 +557,9 @@ class ImClient extends ChangeNotifier {
         mime: mime,
         sha256: sha,
       ),
-      preview: isImage ? '[图片]' : '[文件] $name',
+      preview: isImage
+          ? '[图片]'
+          : (isVideo ? '[视频]' : '[文件] $name'),
       unread: activeConversationId != conversation.id,
     );
   }
@@ -524,65 +589,47 @@ class ImClient extends ChangeNotifier {
 
   // ---------------------------------------------------------------- 发消息
 
-  Future<void> sendText(String conversationId, String text) async {
+  /// 发送一条文本（由 [Outbox] 调用；本方法不插消息、只管网络）。
+  ///
+  /// 返回 true 表示服务端只把消息写进了离线队列，对方还没在线收到。
+  Future<bool> deliverText({
+    required String conversationId,
+    required String msgId,
+    required String text,
+  }) async {
     final client = _requireClient();
-    final error = validateText(text);
-    if (error != null) throw OctProtocolException(error);
-
     final conversation = store.conversationOf(conversationId);
     if (conversation == null) throw OctProtocolException('会话不存在');
-    if (conversation.isGroup && text.trim().runes.length > OctLimits.maxTextRunes) {
-      throw OctProtocolException('消息太长');
-    }
 
     final content = text.trim();
-    final msgId = OctFrames.newMsgId();
     final now = DateTime.now().millisecondsSinceEpoch;
 
-    store.addMessage(
+    final frame = conversation.isGroup
+        ? await client.request({
+            't': 'group.send',
+            'group': conversation.groupId,
+            'text': content,
+            'msg_id': msgId,
+            'seq': now,
+          })
+        : await client.request({
+            't': 'dm',
+            'v': 1,
+            'to': conversation.peerUid,
+            'text': content,
+            'msg_id': msgId,
+            'seq': now,
+          });
+
+    final queued = frame['queued'] == true;
+    store.setMessageState(
       conversationId,
-      Message(
-        id: msgId,
-        msgId: msgId,
-        outgoing: true,
-        kind: MessageKind.text,
-        content: content,
-        timestampMs: now,
-        state: DeliveryState.sending,
-      ),
-      preview: content,
+      msgId,
+      queued ? DeliveryState.queued : DeliveryState.sent,
+      queued: queued,
+      timestampMs: (frame['at'] as num?)?.toInt(),
     );
-
-    try {
-      final frame = conversation.isGroup
-          ? await client.request({
-              't': 'group.send',
-              'group': conversation.groupId,
-              'text': content,
-              'msg_id': msgId,
-              'seq': now,
-            })
-          : await client.request({
-              't': 'dm',
-              'v': 1,
-              'to': conversation.peerUid,
-              'text': content,
-              'msg_id': msgId,
-              'seq': now,
-            });
-
-      final queued = frame['queued'] == true;
-      store.setMessageState(
-        conversationId,
-        msgId,
-        queued ? DeliveryState.queued : DeliveryState.sent,
-        queued: queued,
-        timestampMs: (frame['at'] as num?)?.toInt(),
-      );
-    } catch (e) {
-      store.setMessageState(conversationId, msgId, DeliveryState.failed);
-      rethrow;
-    }
+    return queued;
   }
 
   // ---------------------------------------------------------------- 群
@@ -640,10 +687,11 @@ class ImClient extends ChangeNotifier {
 
   // ---------------------------------------------------------------- 文件
 
-  /// 发送图片 / 文件：走 `file.request → chunk → commit`，完成后本地先显示。
-  Future<void> sendFile(
-    String conversationId,
-    File file, {
+  /// 上传并发送一个附件（由 [Outbox] 调用；本方法不插消息、只管网络）。
+  Future<UploadedFile> deliverFile({
+    required String conversationId,
+    required String msgId,
+    required File file,
     required String fileName,
     required String mime,
     void Function(int sent, int total)? onProgress,
@@ -655,49 +703,23 @@ class ImClient extends ChangeNotifier {
     final conversation = store.conversationOf(conversationId);
     if (conversation == null) throw OctProtocolException('会话不存在');
 
-    final isImage = mime.toLowerCase().startsWith('image/');
-    final msgId = OctFrames.newMsgId();
-    final now = DateTime.now().millisecondsSinceEpoch;
-
-    store.addMessage(
-      conversationId,
-      Message(
-        id: msgId,
-        msgId: msgId,
-        outgoing: true,
-        kind: isImage ? MessageKind.image : MessageKind.file,
-        content: file.path,
-        timestampMs: now,
-        state: DeliveryState.sending,
-        fileName: fileName,
-        fileSize: await file.length(),
-        mime: mime,
-      ),
-      preview: isImage ? '[图片]' : '[文件] $fileName',
+    final uploaded = await files.upload(
+      file: file,
+      fileName: fileName,
+      mime: mime,
+      targetUid: conversation.isGroup ? null : conversation.peerUid,
+      groupId: conversation.isGroup ? conversation.groupId : null,
+      onProgress: onProgress,
     );
-
-    try {
-      final uploaded = await files.upload(
-        file: file,
-        fileName: fileName,
-        mime: mime,
-        targetUid: conversation.isGroup ? null : conversation.peerUid,
-        groupId: conversation.isGroup ? conversation.groupId : null,
-        onProgress: onProgress,
-      );
-      store.attachUpload(
-        conversationId,
-        msgId,
-        fileId: uploaded.fileId,
-        sha256: uploaded.sha256,
-        size: uploaded.size,
-      );
-      // file.commit 后的 file.ready 已经由 request 返回，接收方由 file.notify 得知。
-      store.setMessageState(conversationId, msgId, DeliveryState.sent);
-    } catch (e) {
-      store.setMessageState(conversationId, msgId, DeliveryState.failed);
-      rethrow;
-    }
+    store.attachUpload(
+      conversationId,
+      msgId,
+      fileId: uploaded.fileId,
+      sha256: uploaded.sha256,
+      size: uploaded.size,
+    );
+    store.setMessageState(conversationId, msgId, DeliveryState.sent);
+    return uploaded;
   }
 
   /// 下载附件到应用目录，校验 SHA-256 后回 `file.ack`。
@@ -745,6 +767,8 @@ class ImClient extends ChangeNotifier {
   }
 
   Future<void> disconnect({bool keepAccount = true}) async {
+    _wantOnline = false;
+    _cancelReconnect();
     await _teardown();
     status = ImStatus.offline;
     if (!keepAccount) {
@@ -754,6 +778,8 @@ class ImClient extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    _wantOnline = false;
+    _cancelReconnect();
     await _teardown();
     await account.clearSession();
     status = ImStatus.offline;
@@ -778,6 +804,10 @@ class ImClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _wantOnline = false;
+    _cancelReconnect();
+    _lifecycle?.dispose();
+    _lifecycle = null;
     _teardown();
     super.dispose();
   }

@@ -1,5 +1,5 @@
 /// 消息类型。
-enum MessageKind { text, image, file }
+enum MessageKind { text, image, video, file }
 
 /// 发送状态。
 enum DeliveryState {
@@ -48,6 +48,9 @@ class Message {
   String? mime;
   String? sha256;
 
+  /// 上传 / 下载进度 0~1，只在本机内存里用，不落库。
+  double progress;
+
   Message({
     required this.id,
     required this.outgoing,
@@ -63,6 +66,7 @@ class Message {
     this.fileSize,
     this.mime,
     this.sha256,
+    this.progress = 0,
   });
 
   DateTime get time => DateTime.fromMillisecondsSinceEpoch(timestampMs);
@@ -78,6 +82,7 @@ class Message {
     int? fileSize,
     String? mime,
     String? sha256,
+    double? progress,
   }) =>
       Message(
         id: id,
@@ -94,6 +99,7 @@ class Message {
         fileSize: fileSize ?? this.fileSize,
         mime: mime ?? this.mime,
         sha256: sha256 ?? this.sha256,
+        progress: progress ?? this.progress,
       );
 
   Map<String, dynamic> toMap() => {
