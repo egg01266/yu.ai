@@ -81,6 +81,15 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
+                    // 通知栏常驻：登录后开，退出登录关。
+                    "keepAliveStart" -> {
+                        KeepAliveService.start(applicationContext)
+                        result.success(true)
+                    }
+                    "keepAliveStop" -> {
+                        KeepAliveService.stop(applicationContext)
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }

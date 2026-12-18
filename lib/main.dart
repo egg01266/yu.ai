@@ -42,21 +42,36 @@ Future<void> _boot() async {
   final settings = SettingsController();
   await settings.load();
 
+  // 先建对象、再读登录态：本地库要按账号分片，必须知道当前是谁。
   final store = ChatStore();
-  await store.load();
-
   final favorites = FavoritesStore();
-  await favorites.load();
-
   final im = ImClient(
     store: store,
     onTrustCertificate: askCertificateTrust,
   );
   await im.init();
-  im.attachLifecycle();
+
+  final uid = im.account.uid;
+  if (uid.isNotEmpty) {
+    await AppDatabase.instance.switchAccount(uid);
+    store.selfUid = uid;
+  }
+  await store.load();
 
   final outbox = Outbox(im: im, store: store);
   await outbox.restore();
+  await favorites.load();
+
+  // 登录成功后切分区：换库 + 重载消息/收藏/待发，账号之间不串数据。
+  im.onAccountActivated = (nextUid) async {
+    await AppDatabase.instance.switchAccount(nextUid);
+    store.selfUid = nextUid;
+    await store.reload();
+    await favorites.load();
+    await outbox.reload();
+  };
+
+  im.attachLifecycle();
 
   runApp(ImApp(
     settings: settings,

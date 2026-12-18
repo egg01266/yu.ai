@@ -177,6 +177,7 @@ class Outbox extends ChangeNotifier {
         content: content,
         timestampMs: now,
         state: DeliveryState.queued,
+        seq: now,
         replyName: quoteName.isEmpty ? null : quoteName,
         replyExcerpt: quoteText.isEmpty ? null : quoteText,
       ),
@@ -276,6 +277,7 @@ class Outbox extends ChangeNotifier {
         content: path,
         timestampMs: now,
         state: DeliveryState.queued,
+        seq: now,
         fileName: fileName,
         fileSize: length,
         mime: mime,
@@ -337,6 +339,17 @@ class Outbox extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------- 恢复
+
+  /// 换账号：上一位的待发队列全部丢掉，重新读当前账号的分区。
+  Future<void> reload() async {
+    for (final timer in _timers.values) {
+      timer.cancel();
+    }
+    _timers.clear();
+    _items.clear();
+    notifyListeners();
+    await restore();
+  }
 
   /// 启动时把上次没发完的重新排上（杀进程也不丢）。
   Future<void> restore() async {
@@ -451,6 +464,7 @@ class Outbox extends ChangeNotifier {
           conversationId: item.conversationId,
           msgId: item.msgId,
           text: item.text,
+          seq: item.createdAtMs,
           replyTo: item.replyTo,
           replyName: item.replyName,
           replyExcerpt: item.replyExcerpt,

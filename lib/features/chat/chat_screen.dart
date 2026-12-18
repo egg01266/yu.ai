@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -59,7 +60,9 @@ class _ChatScreenState extends State<ChatScreen> {
     _input.addListener(_onInputChanged);
     final im = context.read<ImClient>();
     im.activeConversationId = widget.conversationId;
-    context.read<ChatStore>().markRead(widget.conversationId);
+    _reportRead();
+    // 停在这个会话里时，来了新消息要顺手把已读位置继续往前推。
+    context.read<ChatStore>().addListener(_onStoreChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (widget.focusMsgId == null) {
         _jumpToBottom();
@@ -69,12 +72,39 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
+  /// 清本地红点，并把已读位置报给服务端（服务端据此不再给本机补红点）。
+  void _reportRead() {
+    if (!mounted) return;
+    final upto = context.read<ChatStore>().markRead(widget.conversationId);
+    if (upto > 0) {
+      unawaited(
+        context.read<ImClient>().sendRead(
+              conversationId: widget.conversationId,
+              uptoSeq: upto,
+            ),
+      );
+    }
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    if (context.read<ImClient>().activeConversationId != widget.conversationId) {
+      return;
+    }
+    final conversation =
+        context.read<ChatStore>().conversationOf(widget.conversationId);
+    if (conversation != null && conversation.unread > 0) {
+      _reportRead();
+    }
+  }
+
   @override
   void dispose() {
     final im = context.read<ImClient>();
     if (im.activeConversationId == widget.conversationId) {
       im.activeConversationId = null;
     }
+    context.read<ChatStore>().removeListener(_onStoreChanged);
     _input
       ..removeListener(_onInputChanged)
       ..dispose();
@@ -909,9 +939,9 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _buildMessageList(List<Message> messages) {
     final rows = <Widget>[];
-    final groupChat =
-        context.read<ChatStore>().conversationOf(widget.conversationId)?.isGroup ??
-            false;
+    final store = context.read<ChatStore>();
+    final conversation = store.conversationOf(widget.conversationId);
+    final groupChat = conversation?.isGroup ?? false;
     DateTime? lastDay;
     for (final message in messages) {
       final day = DateTime(
@@ -932,6 +962,9 @@ class _ChatScreenState extends State<ChatScreen> {
         highlight: _highlightId != null && _highlightId == message.msgId,
         showSender: groupChat && !message.outgoing,
         senderName: message.senderName,
+        readByPeer: message.outgoing &&
+            conversation != null &&
+            store.isReadByOthers(conversation, message),
         onTap: () {
           if (_selecting) {
             _toggleSelect(message);
@@ -1162,6 +1195,7 @@ class _Bubble extends StatelessWidget {
     this.highlight = false,
     this.showSender = false,
     this.senderName,
+    this.readByPeer = false,
   });
 
   final Message message;
@@ -1169,6 +1203,9 @@ class _Bubble extends StatelessWidget {
   final bool selecting;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
+
+  /// 对方（群聊里是所有其他成员）已经读到我这条。
+  final bool readByPeer;
 
   /// 从搜索跳转过来时的短暂高亮。
   final bool highlight;
@@ -1274,17 +1311,20 @@ class _Bubble extends StatelessWidget {
                   ),
                   if (out) ...[
                     const SizedBox(width: 4),
+                    // 单勾＝已送到服务端，双勾＝对方已读。
                     Icon(
                       switch (message.state) {
                         DeliveryState.sending => Icons.schedule,
                         DeliveryState.queued => Icons.schedule,
                         DeliveryState.failed => Icons.error_outline,
-                        DeliveryState.sent => Icons.done,
+                        DeliveryState.sent => readByPeer
+                            ? Icons.done_all
+                            : Icons.done,
                       },
                       size: 12,
                       color: message.state == DeliveryState.failed
                           ? p.danger
-                          : timeColor,
+                          : (readByPeer ? p.accent : timeColor),
                     ),
                   ],
                   if (selecting && selected) ...[

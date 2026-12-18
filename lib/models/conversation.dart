@@ -26,6 +26,15 @@ class Conversation {
   /// 本地已同步到的最大消息时间，下次 hello 用它做 sync_since。
   int syncedUntilMs;
 
+  /// 已读游标：我在这个会话里读到哪一条（压红点）。
+  int readMine;
+
+  /// 私聊对端读到我哪一条；群聊用 readBy 按成员记。
+  int readPeer;
+
+  /// 群成员已读位置：uid -> 读到的 seq。
+  Map<String, int> readBy;
+
   Conversation({
     required this.id,
     required this.kind,
@@ -36,7 +45,10 @@ class Conversation {
     this.lastTimestampMs = 0,
     this.lastPreview = '',
     this.syncedUntilMs = 0,
-  });
+    this.readMine = 0,
+    this.readPeer = 0,
+    Map<String, int>? readBy,
+  }) : readBy = readBy ?? {};
 
   bool get isGroup => kind == ConversationKind.group;
 
@@ -56,6 +68,9 @@ class Conversation {
         'lastTimestampMs': lastTimestampMs,
         'lastPreview': lastPreview,
         'syncedUntilMs': syncedUntilMs,
+        'readMine': readMine,
+        'readPeer': readPeer,
+        'readBy': readBy,
       };
 
   factory Conversation.fromMap(Map<String, dynamic> m) => Conversation(
@@ -71,6 +86,16 @@ class Conversation {
         lastTimestampMs: (m['lastTimestampMs'] as num?)?.toInt() ?? 0,
         lastPreview: (m['lastPreview'] as String?) ?? '',
         syncedUntilMs: (m['syncedUntilMs'] as num?)?.toInt() ?? 0,
+        readMine: (m['readMine'] as num?)?.toInt() ?? 0,
+        readPeer: (m['readPeer'] as num?)?.toInt() ?? 0,
+        readBy: (m['readBy'] is Map)
+            ? (m['readBy'] as Map).map(
+                (key, value) => MapEntry(
+                  key.toString(),
+                  (value as num?)?.toInt() ?? 0,
+                ),
+              )
+            : const <String, int>{},
       );
 
   static String dmId(String uid) => 'dm:$uid';

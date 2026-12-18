@@ -41,6 +41,9 @@ class Message {
   /// 协议版本：1 普通，2 端到端加密信封。
   int v;
 
+  /// 服务端 seq：已读回执按它比较（对方已读位置 >= 这条 seq 就算已读）。
+  int seq;
+
   /// 附件元数据（file_id、文件名、大小、mime、sha256）。
   String? fileId;
   String? fileName;
@@ -71,6 +74,7 @@ class Message {
     this.state = DeliveryState.sent,
     this.queued = false,
     this.v = 1,
+    this.seq = 0,
     this.fileId,
     this.fileName,
     this.fileSize,
@@ -91,6 +95,7 @@ class Message {
     DeliveryState? state,
     bool? queued,
     int? timestampMs,
+    int? seq,
     String? fileId,
     String? fileName,
     int? fileSize,
@@ -108,6 +113,7 @@ class Message {
         state: state ?? this.state,
         queued: queued ?? this.queued,
         v: v,
+        seq: seq ?? this.seq,
         fileId: fileId ?? this.fileId,
         fileName: fileName ?? this.fileName,
         fileSize: fileSize ?? this.fileSize,
@@ -130,6 +136,7 @@ class Message {
         'state': state.name,
         'queued': queued,
         'v': v,
+        'seq': seq,
         'fileId': fileId,
         'fileName': fileName,
         'fileSize': fileSize,
@@ -157,6 +164,7 @@ class Message {
         ),
         queued: (m['queued'] as bool?) ?? false,
         v: (m['v'] as num?)?.toInt() ?? 1,
+        seq: (m['seq'] as num?)?.toInt() ?? 0,
         fileId: m['fileId'] as String?,
         fileName: m['fileName'] as String?,
         fileSize: (m['fileSize'] as num?)?.toInt(),

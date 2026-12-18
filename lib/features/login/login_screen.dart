@@ -1,15 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../core/net/frames.dart';
 import '../../core/net/oct_client.dart';
+import '../../core/platform/keep_alive.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../state/im_client.dart';
 
-/// 登录方式。
-enum LoginMode { login, register, guest }
+/// 登录方式。只保留账号登录：游客模式已下线，服务端也会拒绝。
+enum LoginMode { login, register }
 
-/// 登录 / 注册 / 游客登录。
+/// 登录 / 注册。
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -18,18 +19,50 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
+  static const _batteryTipKey = 'battery_tip_shown_v1';
+
   final _host = TextEditingController(text: '127.0.0.1');
   final _port = TextEditingController(text: '7777');
   final _invite = TextEditingController();
   final _username = TextEditingController();
   final _password = TextEditingController();
   final _nickname = TextEditingController();
-  final _appId = TextEditingController(text: 'octchat-test-client');
-  final _appKey = TextEditingController(text: 'octchat-test-guest-key-v1');
 
   LoginMode _mode = LoginMode.login;
   bool _busy = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeShowBatteryTip());
+  }
+
+  /// 首次启动在登录页提示一次：去系统设置里关掉电池优化，否则后台会被杀。
+  /// 只提示，不改系统设置，也不反复打扰。
+  Future<void> _maybeShowBatteryTip() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(_batteryTipKey) == true || !mounted) return;
+    await prefs.setBool(_batteryTipKey, true);
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('让消息不断线'),
+        content: const Text(
+          '系统可能会在后台杀掉应用，导致收不到新消息。\n\n'
+          '建议到「设置 → 电池 → 电池优化」里把 yu.ai 设为「不优化」。\n'
+          '这一步需要你自己在系统里操作，应用内无法代劳。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('好的'),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   void dispose() {
@@ -40,8 +73,6 @@ class _LoginScreenState extends State<LoginScreen> {
       _username,
       _password,
       _nickname,
-      _appId,
-      _appKey,
     ]) {
       controller.dispose();
     }
@@ -58,7 +89,7 @@ class _LoginScreenState extends State<LoginScreen> {
     }
     final username = _username.text.trim();
     final password = _password.text;
-    if (_mode != LoginMode.guest && (username.isEmpty || password.isEmpty)) {
+    if (username.isEmpty || password.isEmpty) {
       setState(() => _error = '请填写账号和密码');
       return;
     }
@@ -70,25 +101,17 @@ class _LoginScreenState extends State<LoginScreen> {
 
     final im = context.read<ImClient>();
     try {
-      if (_mode == LoginMode.guest) {
-        await im.loginAsGuest(
-          host: host,
-          port: port,
-          appId: _appId.text.trim(),
-          appKey: _appKey.text.trim(),
-          inviteToken: _invite.text.trim(),
-        );
-      } else {
-        await im.loginWithPassword(
-          host: host,
-          port: port,
-          username: username,
-          password: password,
-          name: _nickname.text.trim(),
-          register: _mode == LoginMode.register,
-          inviteToken: _invite.text.trim(),
-        );
-      }
+      await im.loginWithPassword(
+        host: host,
+        port: port,
+        username: username,
+        password: password,
+        name: _nickname.text.trim(),
+        register: _mode == LoginMode.register,
+        inviteToken: _invite.text.trim(),
+      );
+      // 登录成功就把常驻通知挂上，切后台不掉线。
+      await AppKeepAlive.start();
     } on OctProtocolException catch (e) {
       setState(() => _error = e.message);
     } catch (e) {
@@ -159,7 +182,6 @@ class _LoginScreenState extends State<LoginScreen> {
                             switch (mode) {
                               LoginMode.login => '登录',
                               LoginMode.register => '注册',
-                              LoginMode.guest => '游客',
                             },
                             style: TextStyle(
                               color:
@@ -193,39 +215,23 @@ class _LoginScreenState extends State<LoginScreen> {
               label: '连接令牌（服务端设置 -token 时必填）',
               hint: '可留空',
             ),
-            if (_mode == LoginMode.guest) ...[
-              _Field(controller: _appId, label: 'app_id', hint: '官方客户端 id'),
+            _Field(
+              controller: _username,
+              label: '账号',
+              hint: '3–32 位字母 / 数字 / _ / -',
+            ),
+            _Field(
+              controller: _password,
+              label: '密码',
+              hint: '6–64 位',
+              obscure: true,
+            ),
+            if (_mode == LoginMode.register)
               _Field(
-                controller: _appKey,
-                label: 'app_key',
-                hint: '官方客户端 key',
+                controller: _nickname,
+                label: '昵称（1–24 字）',
+                hint: '留空则用账号名',
               ),
-              Padding(
-                padding: const EdgeInsets.only(top: 4, bottom: 8),
-                child: Text(
-                  '游客凭据需与服务端一致；仓库内置测试凭据仅用于自测服务端。',
-                  style: TextStyle(color: p.secondaryText, fontSize: 12),
-                ),
-              ),
-            ] else ...[
-              _Field(
-                controller: _username,
-                label: '账号',
-                hint: '3–32 位字母 / 数字 / _ / -',
-              ),
-              _Field(
-                controller: _password,
-                label: '密码',
-                hint: '6–64 位',
-                obscure: true,
-              ),
-              if (_mode == LoginMode.register)
-                _Field(
-                  controller: _nickname,
-                  label: '昵称（1–24 字）',
-                  hint: '留空则用账号名',
-                ),
-            ],
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -258,7 +264,6 @@ class _LoginScreenState extends State<LoginScreen> {
                         switch (_mode) {
                           LoginMode.login => '登录',
                           LoginMode.register => '注册并登录',
-                          LoginMode.guest => '游客登录',
                         },
                         style: const TextStyle(fontSize: 15),
                       ),
@@ -306,7 +311,7 @@ class _Field extends StatelessWidget {
           labelText: label,
           hintText: hint,
           labelStyle: TextStyle(color: p.secondaryText, fontSize: 13),
-          hintStyle: TextStyle(color: p.secondaryText.withValues(alpha: 0.6)),
+          hintStyle: TextStyle(color: p.secondaryText, fontSize: 13),
           filled: true,
           fillColor: p.searchField,
           border: OutlineInputBorder(

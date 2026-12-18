@@ -24,6 +24,16 @@ class ChatStore extends ChangeNotifier {
 
   // ---------------------------------------------------------------- 加载
 
+  /// 换账号时重新读本地库：先把上一位的内存状态清干净。
+  Future<void> reload() async {
+    _contacts.clear();
+    _conversations.clear();
+    _messages.clear();
+    _groups.clear();
+    _ready = false;
+    await load();
+  }
+
   Future<void> load() async {
     final db = AppDatabase.instance;
 
@@ -276,15 +286,70 @@ class ChatStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  void markRead(String conversationId) {
+  /// 打开会话时清红点，返回要上报给服务端的已读位置（0 表示没有新东西）。
+  int markRead(String conversationId) {
     final conversation = _conversations[conversationId];
-    if (conversation == null || conversation.unread == 0) return;
+    if (conversation == null) return 0;
+    final latest = _latestIncomingSeq(conversationId);
+    if (conversation.unread == 0 && latest <= conversation.readMine) return 0;
     conversation.unread = 0;
+    if (latest > conversation.readMine) conversation.readMine = latest;
     AppDatabase.instance.conversations.put(
       conversationId,
       conversation.toMap(),
     );
     notifyListeners();
+    return conversation.readMine;
+  }
+
+  int _latestIncomingSeq(String conversationId) {
+    final list = _messages[conversationId];
+    if (list == null) return 0;
+    var latest = 0;
+    for (final message in list) {
+      if (message.outgoing || message.seq <= latest) continue;
+      latest = message.seq;
+    }
+    return latest;
+  }
+
+  /// 收到 msg.read：by 是自己就同步已读位置，是别人就更新对方读到哪。
+  void applyReadCursor(
+    String conversationId, {
+    required String by,
+    required int uptoSeq,
+  }) {
+    if (uptoSeq <= 0) return;
+    final conversation = _conversations[conversationId];
+    if (conversation == null) return;
+    if (by.isEmpty || by == selfUid) {
+      if (uptoSeq > conversation.readMine) {
+        conversation.readMine = uptoSeq;
+        conversation.unread = 0;
+      }
+    } else if (conversation.isGroup) {
+      final current = conversation.readBy[by] ?? 0;
+      if (uptoSeq > current) conversation.readBy[by] = uptoSeq;
+    } else if (uptoSeq > conversation.readPeer) {
+      conversation.readPeer = uptoSeq;
+    }
+    AppDatabase.instance.conversations.put(
+      conversationId,
+      conversation.toMap(),
+    );
+    notifyListeners();
+  }
+
+  /// 自己发的消息对方读到没有：私聊看 readPeer，群聊看所有其他成员。
+  bool isReadByOthers(Conversation conversation, Message message) {
+    if (message.seq <= 0) return false;
+    if (!conversation.isGroup) return conversation.readPeer >= message.seq;
+    if (conversation.readBy.isEmpty) return false;
+    for (final entry in conversation.readBy.entries) {
+      if (entry.key == selfUid) continue;
+      if (entry.value < message.seq) return false;
+    }
+    return true;
   }
 
   void clearHistory(String conversationId) {

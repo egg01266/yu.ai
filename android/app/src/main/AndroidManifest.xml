@@ -4,6 +4,10 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- 通知栏常驻：前台服务 + 通知权限提示。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:label="yu.ai"
         android:name="${applicationName}"
@@ -30,6 +34,12 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- 通知栏常驻服务：切后台保持连接不断。 -->
+        <service
+            android:name=".KeepAliveService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- 附件下载后交给系统应用打开时，用 FileProvider 授权读权限。 -->
         <provider
             android:name="androidx.core.content.FileProvider"

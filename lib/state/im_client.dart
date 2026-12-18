@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
 import '../core/net/file_transfer.dart';
 import '../core/net/oct_client.dart';
 import '../core/net/text_control.dart';
+import '../core/platform/keep_alive.dart';
+import '../core/storage/app_database.dart';
 import '../models/chat_group.dart';
 import '../models/conversation.dart';
 import '../models/message.dart';
@@ -26,6 +28,9 @@ class ImClient extends ChangeNotifier {
 
   /// 首次连接自签 / 未知证书时询问用户是否信任。
   final Future<bool> Function(String fingerprint)? onTrustCertificate;
+
+  /// 登录拿到 uid 后切本地账号分区（换库 + 重载消息/收藏/待发）。
+  Future<void> Function(String uid)? onAccountActivated;
 
   OctClient? _client;
   FileTransfer? _files;
@@ -104,6 +109,10 @@ class ImClient extends ChangeNotifier {
 
   bool get isGuest => _guest;
   bool get online => status == ImStatus.online;
+
+  /// 有没有可用的登录状态。界面守卫看这个而不是 online：
+  /// 断线重连、切后台被系统掐断连接时，不应该把用户踢回登录页。
+  bool get hasSession => account.canResume;
   String get selfUid => account.uid;
   String get selfName => account.name;
   String? get certificate => _client?.certificate;
@@ -262,9 +271,8 @@ class ImClient extends ChangeNotifier {
         onTimeout: () => throw OctProtocolException('登录超时，服务端没有回应'),
       );
 
-      _applyWelcome(welcome, guest: guest);
-      _helloCompleter = null;
-    } catch (e) {
+      await _applyWelcome(welcome, guest: guest);
+      _helloCompleter = null;    } catch (e) {
       lastError = e is OctProtocolException ? e.message : '$e';
       status = ImStatus.offline;
       await _teardown();
@@ -272,8 +280,14 @@ class ImClient extends ChangeNotifier {
       rethrow;
     }
   }
-  void _applyWelcome(Map<String, dynamic> welcome, {required bool guest}) {
+  Future<void> _applyWelcome(
+      Map<String, dynamic> welcome, {required bool guest}) async {
     final self = (welcome['self'] as Map?)?.cast<String, dynamic>() ?? {};
+    final nextUid = (self['uid'] as String?) ?? '';
+    // 换账号：先把本地库切到这个 uid 的分区，再往里写数据。
+    if (nextUid.isNotEmpty && nextUid != AppDatabase.instance.accountKey) {
+      await onAccountActivated?.call(nextUid);
+    }
     account
       ..uid = (self['uid'] as String?) ?? ''
       ..name = (self['name'] as String?) ?? ''
@@ -306,6 +320,37 @@ class ImClient extends ChangeNotifier {
     }
     store.applyGroups(groups);
 
+    // 已读游标：我的用来压红点，对方的用来显示小勾。
+    final rawReads = welcome['reads'];
+    if (rawReads is List) {
+      for (final item in rawReads) {
+        if (item is! Map) continue;
+        final map = item.cast<String, dynamic>();
+        final scope = (map['scope'] as String?) ?? 'dm';
+        final by = (map['by'] as String?) ?? '';
+        final upto = (map['upto_seq'] as num?)?.toInt() ?? 0;
+        if (upto <= 0) continue;
+        if (scope == 'group') {
+          final gid = (map['group'] as String?) ?? '';
+          if (gid.isEmpty) continue;
+          store.applyReadCursor(
+            Conversation.groupIdOf(gid),
+            by: by,
+            uptoSeq: upto,
+          );
+        } else {
+          final peer = (map['peer'] as String?) ?? '';
+          final other = (by.isNotEmpty && by != account.uid) ? by : peer;
+          if (other.isEmpty) continue;
+          store.applyReadCursor(
+            Conversation.dmId(other),
+            by: by,
+            uptoSeq: upto,
+          );
+        }
+      }
+    }
+
     friendRequests.clear();
     final rawRequests = welcome['friend_requests'];
     if (rawRequests is List) {
@@ -324,6 +369,8 @@ class ImClient extends ChangeNotifier {
     _wantOnline = true;
     _retryAttempt = 0;
     _cancelReconnect();
+    // 在线后挂常驻通知，切后台不容易被系统回收。
+    unawaited(AppKeepAlive.start());
     notifyListeners();
   }
 
@@ -347,6 +394,10 @@ class ImClient extends ChangeNotifier {
 
       case 'msg.deleted':
         _onMessageDeleted(frame);
+        break;
+
+      case 'msg.read':
+        _onReadReceipt(frame);
         break;
 
       case 'groups':
@@ -476,14 +527,19 @@ class ImClient extends ChangeNotifier {
         timestampMs: timestampMs,
         queued: frame['queued'] == true,
         v: v,
+        seq: (frame['seq'] as num?)?.toInt() ?? 0,
         replyName: nativeReply?.name ?? quote?.name,
         replyExcerpt: nativeReply?.excerpt ?? quote?.excerpt,
       ),
       preview: body,
-      unread: activeConversationId != conversation.id,
+      unread: activeConversationId != conversation.id &&
+          ((frame['seq'] as num?)?.toInt() ?? 0) > conversation.readMine,
     );
     if (added && activeConversationId == conversation.id) {
-      store.markRead(conversation.id);
+      final upto = store.markRead(conversation.id);
+      if (upto > 0) {
+        unawaited(sendRead(conversationId: conversation.id, uptoSeq: upto));
+      }
     }
     _trackOfflineId(frame);
   }
@@ -571,15 +627,20 @@ class ImClient extends ChangeNotifier {
         content: body,
         timestampMs: timestampMs,
         queued: frame['queued'] == true,
+        seq: (frame['seq'] as num?)?.toInt() ?? 0,
         replyName: nativeReply?.name ?? quote?.name,
         replyExcerpt: nativeReply?.excerpt ?? quote?.excerpt,
         senderName: name.isEmpty ? null : name,
       ),
       preview: name.isEmpty ? body : '$name：$body',
-      unread: activeConversationId != conversation.id,
+      unread: activeConversationId != conversation.id &&
+          ((frame['seq'] as num?)?.toInt() ?? 0) > conversation.readMine,
     );
     if (added && activeConversationId == conversation.id) {
-      store.markRead(conversation.id);
+      final upto = store.markRead(conversation.id);
+      if (upto > 0) {
+        unawaited(sendRead(conversationId: conversation.id, uptoSeq: upto));
+      }
     }
     _trackOfflineId(frame);
   }
@@ -671,6 +732,7 @@ class ImClient extends ChangeNotifier {
     required String conversationId,
     required String msgId,
     required String text,
+    int? seq,
     String? replyTo,
     String? replyName,
     String? replyExcerpt,
@@ -681,6 +743,8 @@ class ImClient extends ChangeNotifier {
 
     final content = text.trim();
     final now = DateTime.now().millisecondsSinceEpoch;
+    // seq 用本地消息的时间戳，服务端原样回显，已读回执按它比较。
+    final messageSeq = seq ?? now;
 
     final reply = <String, dynamic>{
       if ((replyTo ?? '').trim().isNotEmpty) 'reply_to': replyTo!.trim(),
@@ -695,7 +759,7 @@ class ImClient extends ChangeNotifier {
             'group': conversation.groupId,
             'text': content,
             'msg_id': msgId,
-            'seq': now,
+            'seq': messageSeq,
             ...reply,
           })
         : await client.request({
@@ -704,7 +768,7 @@ class ImClient extends ChangeNotifier {
             'to': conversation.peerUid,
             'text': content,
             'msg_id': msgId,
-            'seq': now,
+            'seq': messageSeq,
             ...reply,
           });
 
@@ -733,6 +797,51 @@ class ImClient extends ChangeNotifier {
       if (conversation.isGroup) 'group': conversation.groupId,
       if (!conversation.isGroup) 'to': conversation.peerUid,
     });
+  }
+
+  /// 上报已读位置：服务端据此清掉离线红点，并给对方推 msg.read。
+  Future<void> sendRead({
+    required String conversationId,
+    required int uptoSeq,
+  }) async {
+    if (uptoSeq <= 0) return;
+    final client = _client;
+    if (client == null || status != ImStatus.online) return;
+    final conversation = store.conversationOf(conversationId);
+    if (conversation == null) return;
+    try {
+      await client.request({
+        't': 'msg.read',
+        if (conversation.isGroup)
+          'group': conversation.groupId
+        else
+          'to': conversation.peerUid,
+        'upto_seq': uptoSeq,
+      });
+    } catch (_) {
+      // 已读上报失败不打扰用户，下次进会话还会再报。
+    }
+  }
+
+  /// 收到 msg.read：对方读到哪一条，用来给己方消息打小勾。
+  void _onReadReceipt(Map<String, dynamic> frame) {
+    final by = (frame['by'] as String?)?.trim() ?? '';
+    final from = (frame['from'] as String?)?.trim() ?? '';
+    final reader = by.isNotEmpty ? by : from;
+    final upto = (frame['upto_seq'] as num?)?.toInt() ?? 0;
+    if (upto <= 0) return;
+    final gid = (frame['group'] as String?)?.trim() ?? '';
+    String conversationId;
+    if (gid.isNotEmpty) {
+      conversationId = Conversation.groupIdOf(gid);
+    } else {
+      final peer = reader.isNotEmpty && reader != selfUid
+          ? reader
+          : ((frame['to'] as String?) ?? '').trim();
+      if (peer.isEmpty) return;
+      conversationId = Conversation.dmId(peer);
+    }
+    store.applyReadCursor(conversationId, by: reader, uptoSeq: upto);
   }
 
   // ---------------------------------------------------------------- 群
@@ -887,6 +996,7 @@ class ImClient extends ChangeNotifier {
     await account.clearSession();
     status = ImStatus.offline;
     store.selfUid = '';
+    await AppKeepAlive.stop();
     notifyListeners();
   }
 

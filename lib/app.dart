@@ -71,7 +71,9 @@ class _Gate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final online = context.select<ImClient, bool>((im) => im.online);
-    return online ? const MainShell() : const LoginScreen();
+    // 只看「有没有可恢复的登录态」，不看当前是否在线：
+    // 重连、切后台被系统掐断 socket 时不能把已登录用户踢回登录页。
+    final hasSession = context.select<ImClient, bool>((im) => im.hasSession);
+    return hasSession ? const MainShell() : const LoginScreen();
   }
 }
