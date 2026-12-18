@@ -1,6 +1,0 @@
-<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map>
-    <string name="flutter.custom_profiles">[{&quot;id&quot;:&quot;custom&quot;,&quot;name&quot;:&quot;本地假模型&quot;,&quot;baseUrl&quot;:&quot;http://10.0.2.2:8765/v1&quot;,&quot;model&quot;:&quot;test&quot;,&quot;protocol&quot;:&quot;openai&quot;,&quot;custom&quot;:true}]</string>
-    <string name="flutter.active_profile_id">custom</string>
-    <string name="flutter.profile.custom.key">test</string>
-</map>
