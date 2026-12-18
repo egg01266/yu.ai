@@ -83,7 +83,7 @@ class KeepAliveService : Service() {
         }
 
         return builder
-            .setContentTitle("OctChat 正在保持连接")
+            .setContentTitle("OctChat Plus 正在保持连接")
             .setContentText("新消息会及时提醒你")
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentIntent(open)

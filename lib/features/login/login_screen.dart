@@ -50,7 +50,7 @@ class _LoginScreenState extends State<LoginScreen> {
         title: const Text('让消息不断线'),
         content: const Text(
           '系统可能会在后台杀掉应用，导致收不到新消息。\n\n'
-          '建议到「设置 → 电池 → 电池优化」里把 OctChat 设为「不优化」。\n'
+          '建议到「设置 → 电池 → 电池优化」里把 OctChat Plus 设为「不优化」。\n'
           '这一步需要你自己在系统里操作，应用内无法代劳。',
         ),
         actions: [
@@ -139,7 +139,7 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
             const SizedBox(height: 20),
             Text(
-              'OctChat',
+              'OctChat Plus',
               style: TextStyle(
                 color: p.primaryText,
                 fontSize: 26,

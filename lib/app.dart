@@ -46,7 +46,7 @@ class ImApp extends StatelessWidget {
           builder: (_, epoch, _) => MaterialApp(
             key: ValueKey('app-$epoch'),
             navigatorKey: CrashGuard.navigatorKey,
-            title: 'OctChat',
+            title: 'OctChat Plus',
             debugShowCheckedModeBanner: false,
             theme: TgAppTheme.light(),
             darkTheme: TgAppTheme.dark(),
