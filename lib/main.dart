@@ -4,14 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app.dart';
-import 'core/gateway/lan_gateway.dart';
 import 'core/storage/app_database.dart';
 import 'core/ui/crash_guard.dart';
-import 'extensions/extension_controller.dart';
-import 'state/persona_controller.dart';
-import 'state/session_controller.dart';
+import 'state/chat_store.dart';
 import 'state/settings_controller.dart';
-import 'state/usage_store.dart';
 
 Future<void> main() async {
   CrashGuard.install();
@@ -39,33 +35,10 @@ Future<void> _boot() async {
   await AppDatabase.instance.init();
 
   final settings = SettingsController();
-  final sessions = SessionController();
-  final personas = PersonaController();
   await settings.load();
-  await sessions.load();
-  // 默认不带人设：通讯录一开始是空的，角色由用户新建或从 XML 导入。
-  await personas.load();
 
-  final usage = UsageStore();
-  await usage.load();
+  final store = ChatStore();
+  await store.load();
 
-  final extensions = ExtensionController(
-    settings: settings,
-    sessions: sessions,
-  );
-  await extensions.load();
-
-  final gateway = LanGateway(settings);
-  if (settings.config.gatewayOn) {
-    unawaited(gateway.start(port: settings.config.gatewayPort));
-  }
-
-  runApp(YuApp(
-    settings: settings,
-    sessions: sessions,
-    personas: personas,
-    extensions: extensions,
-    usage: usage,
-    gateway: gateway,
-  ));
+  runApp(ImApp(settings: settings, store: store));
 }

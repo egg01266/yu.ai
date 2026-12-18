@@ -1,16 +1,13 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
 
-import '../../core/ui/app_exit.dart';
 import '../../core/ui/tg_theme.dart';
-import '../../state/reply_hub.dart';
+import '../../state/chat_store.dart';
 import '../contacts/contacts_screen.dart';
-import '../discover/discover_screen.dart';
-import '../extensions/extensions_screen.dart';
 import '../home/home_screen.dart';
 import '../mine/mine_screen.dart';
 
-/// 五页主框架。底栏是聊天类应用的常规形态：白底 + 顶部发丝线 + 选中变主题色。
+/// 主框架：消息 / 通讯录 / 我的 三个页签。
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
 
@@ -21,59 +18,54 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _index = 0;
 
-  static const _items = <_NavItem>[
-    _NavItem(icon: Icons.chat_bubble_outline, active: Icons.chat_bubble, label: '聊天'),
-    _NavItem(icon: Icons.people_outline, active: Icons.people, label: '通讯录'),
-    _NavItem(icon: Icons.explore_outlined, active: Icons.explore, label: '发现'),
-    _NavItem(icon: Icons.widgets_outlined, active: Icons.widgets, label: '扩展'),
-    _NavItem(icon: Icons.person_outline, active: Icons.person, label: '我的'),
-  ];
-
-  static const _pages = <Widget>[
+  static const List<Widget> _pages = [
     HomeScreen(),
     ContactsScreen(),
-    DiscoverScreen(),
-    ExtensionsScreen(),
     MineScreen(),
   ];
 
   @override
   Widget build(BuildContext context) {
-    final p = TgTheme.of(context);
-    return PopScope(
-      // 返回键由这里决定：回复还没写完就先退到桌面，等它写完再让用户真正退出。
-      canPop: ReplyHub.instance.hasActive,
-      onPopInvokedWithResult: (didPop, result) async {
-        if (didPop) return;
-        if (ReplyHub.instance.hasActive) {
-          final ok = await AppExit.moveToBack();
-          if (!ok) SystemNavigator.pop();
-          return;
-        }
-        SystemNavigator.pop();
-      },
-      child: Scaffold(
-        body: IndexedStack(index: _index, children: _pages),
-        bottomNavigationBar: Container(
-          decoration: BoxDecoration(
-            color: p.appBar,
-            border: Border(top: BorderSide(color: p.divider, width: 0.5)),
-          ),
-          child: SafeArea(
-            top: false,
-            child: SizedBox(
-              height: 56,
-              child: Row(
-                children: List.generate(_items.length, (i) {
-                  return Expanded(
-                    child: _NavButton(
-                      item: _items[i],
-                      selected: i == _index,
-                      onTap: () => setState(() => _index = i),
-                    ),
-                  );
-                }),
-              ),
+    final p = context.tg;
+    final unread = context.select<ChatStore, int>((s) => s.totalUnread);
+
+    return Scaffold(
+      backgroundColor: p.background,
+      body: IndexedStack(index: _index, children: _pages),
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          color: p.appBar,
+          border: Border(top: BorderSide(color: p.divider, width: 0.5)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: 56,
+            child: Row(
+              children: [
+                _NavItem(
+                  icon: Icons.chat_bubble_outline,
+                  activeIcon: Icons.chat_bubble,
+                  label: '消息',
+                  selected: _index == 0,
+                  badge: unread,
+                  onTap: () => setState(() => _index = 0),
+                ),
+                _NavItem(
+                  icon: Icons.people_outline,
+                  activeIcon: Icons.people,
+                  label: '通讯录',
+                  selected: _index == 1,
+                  onTap: () => setState(() => _index = 1),
+                ),
+                _NavItem(
+                  icon: Icons.person_outline,
+                  activeIcon: Icons.person,
+                  label: '我的',
+                  selected: _index == 2,
+                  onTap: () => setState(() => _index = 2),
+                ),
+              ],
             ),
           ),
         ),
@@ -82,56 +74,71 @@ class _MainShellState extends State<MainShell> {
   }
 }
 
-class _NavItem {
-  final IconData icon;
-  final IconData active;
-  final String label;
-  const _NavItem({required this.icon, required this.active, required this.label});
-}
-
-class _NavButton extends StatelessWidget {
-  const _NavButton({
-    required this.item,
+class _NavItem extends StatelessWidget {
+  const _NavItem({
+    required this.icon,
+    required this.activeIcon,
+    required this.label,
     required this.selected,
     required this.onTap,
+    this.badge = 0,
   });
 
-  final _NavItem item;
+  final IconData icon;
+  final IconData activeIcon;
+  final String label;
   final bool selected;
   final VoidCallback onTap;
+  final int badge;
 
   @override
   Widget build(BuildContext context) {
-    final p = TgTheme.of(context);
+    final p = context.tg;
     final color = selected ? p.accent : p.secondaryText;
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          TweenAnimationBuilder<double>(
-            tween: Tween(begin: 0, end: selected ? 1 : 0),
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeOutBack,
-            builder: (_, v, child) => Transform.scale(
-              scale: 1 + 0.10 * v,
-              child: child,
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(selected ? activeIcon : icon, size: 24, color: color),
+                if (badge > 0)
+                  Positioned(
+                    right: -8,
+                    top: -4,
+                    child: Container(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: p.danger,
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: Text(
+                        badge > 99 ? '99+' : '$badge',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            child: Icon(selected ? item.active : item.icon, size: 24, color: color),
-          ),
-          const SizedBox(height: 3),
-          AnimatedDefaultTextStyle(
-            duration: TgMotion.fast,
-            style: TextStyle(
-              fontSize: 10.5,
-              height: 1.1,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              color: color,
+            const SizedBox(height: 3),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                color: color,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              ),
             ),
-            child: Text(item.label),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

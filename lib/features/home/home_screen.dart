@@ -3,377 +3,178 @@ import 'package:provider/provider.dart';
 
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
-import '../../models/chat_session.dart';
-import '../../state/session_controller.dart';
+import '../../models/contact.dart';
+import '../../models/conversation.dart';
+import '../../state/chat_store.dart';
 import '../chat/chat_screen.dart';
 
-/// 会话列表（文件夹标签 + 76dp 行高 + 右下新建）。
-class HomeScreen extends StatefulWidget {
+/// 会话列表。
+class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
-}
-
-class _HomeScreenState extends State<HomeScreen> {
-  int _tab = 0;
-  bool _searching = false;
-  String _query = '';
-  final TextEditingController _searchCtrl = TextEditingController();
-
-  static const _tabs = ['全部', '重要'];
-
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
-  List<ChatSession> _visible(SessionController c) {
-    var list = _tab == 1
-        ? c.sessions.where((s) => s.pinned).toList()
-        : List<ChatSession>.from(c.sessions);
-    final q = _query.trim().toLowerCase();
-    if (q.isNotEmpty) {
-      list = list
-          .where((s) =>
-              s.title.toLowerCase().contains(q) ||
-              s.lastPreview.toLowerCase().contains(q) ||
-              s.messages.any((m) => m.content.toLowerCase().contains(q)))
-          .toList();
-    }
-    return list;
-  }
-
-  Future<void> _openChat(ChatSession session) async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => ChatScreen(sessionId: session.id)),
-    );
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _newChat() async {
-    final c = context.read<SessionController>();
-    final session = await c.createSession();
-    if (!mounted) return;
-    await _openChat(session);
-  }
-
-  Future<void> _showActions(ChatSession session) async {
-    final c = context.read<SessionController>();
-    final pal = context.tg;
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(
-                session.pinned ? Icons.push_pin : Icons.push_pin_outlined,
-                color: pal.secondaryText,
-              ),
-              title: Text(session.pinned ? '取消重要' : '标为重要'),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await c.togglePin(session.id);
-              },
-            ),
-            ListTile(
-              leading: Icon(Icons.drive_file_rename_outline, color: pal.secondaryText),
-              title: const Text('重命名'),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await _rename(session);
-              },
-            ),
-            ListTile(
-              leading: Icon(Icons.delete_outline, color: pal.danger),
-              title: Text('删除会话', style: TextStyle(color: pal.danger)),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await _confirmDelete(session);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _rename(ChatSession session) async {
-    final ctrl = TextEditingController(text: session.title);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名会话'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: '会话名称'),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (name == null || name.trim().isEmpty || !mounted) return;
-    await context.read<SessionController>().renameSession(session.id, name);
-  }
-
-  Future<void> _confirmDelete(ChatSession session) async {
-    final danger = context.tg.danger;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除会话'),
-        content: Text('「${session.title}」及其消息将被删除，此操作不可撤销。'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(backgroundColor: danger),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-    await context.read<SessionController>().deleteSession(session.id);
-  }
-
-  @override
   Widget build(BuildContext context) {
     final p = context.tg;
-    final sessionController = context.watch<SessionController>();
-    final sessions = _visible(sessionController);
+    final store = context.watch<ChatStore>();
+    final conversations = store.conversations;
 
     return Scaffold(
       backgroundColor: p.background,
-      body: SafeArea(
-        bottom: false,
-        child: Stack(
+      appBar: AppBar(
+        backgroundColor: p.appBar,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        titleSpacing: 16,
+        title: Text(
+          '消息',
+          style: TextStyle(
+            color: p.primaryText,
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: '新建聊天',
+            icon: Icon(Icons.edit_outlined, color: p.secondaryText),
+            onPressed: () => _startChat(context),
+          ),
+          const SizedBox(width: 4),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(0.5),
+          child: Container(height: 0.5, color: p.divider),
+        ),
+      ),
+      body: conversations.isEmpty
+          ? _EmptyState(onCreate: () => _startChat(context))
+          : ListView.separated(
+              itemCount: conversations.length,
+              separatorBuilder: (_, __) => Padding(
+                padding: const EdgeInsets.only(left: 84),
+                child: Container(height: 0.5, color: p.divider),
+              ),
+              itemBuilder: (context, i) => _ConversationRow(
+                conversation: conversations[i],
+                title: store.titleOf(conversations[i]),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) =>
+                        ChatScreen(conversationId: conversations[i].id),
+                  ),
+                ),
+              ),
+            ),
+    );
+  }
+
+  Future<void> _startChat(BuildContext context) async {
+    final store = context.read<ChatStore>();
+    if (store.contacts.isEmpty) {
+      _toast(context, '通讯录还是空的，先去「通讯录」添加联系人');
+      return;
+    }
+    final picked = await showModalBottomSheet<Contact>(
+      context: context,
+      backgroundColor: context.tg.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Column(
-              children: [
-                _TopBar(
-                  searching: _searching,
-                  controller: _searchCtrl,
-                  onQuery: (v) {
-                setState(() => _query = v);
-                // 会话消息平时不在内存里（分片存储），搜索时按需读回来。
-                if (v.trim().isNotEmpty) {
-                  context.read<SessionController>().ensureMessagesLoaded();
-                }
-              },
-                  onToggleSearch: () {
-                    setState(() {
-                      _searching = !_searching;
-                      if (!_searching) {
-                        _query = '';
-                        _searchCtrl.clear();
-                      }
-                    });
-                  },
-                  onCloseSearch: () {
-                    setState(() {
-                      _searching = false;
-                      _query = '';
-                      _searchCtrl.clear();
-                    });
-                  },
-                ),
-                if (!_searching) _buildTabs(p),
-                Container(height: 0.5, color: p.divider),
-                Expanded(
-                  child: sessions.isEmpty
-                      ? _EmptyChats(searching: _query.isNotEmpty, onCreate: _newChat)
-                      : ListView.builder(
-                          padding: const EdgeInsets.only(bottom: 96),
-                          itemCount: sessions.length,
-                          itemBuilder: (context, index) {
-                            final s = sessions[index];
-                            return _DialogRow(
-                              session: s,
-                              onTap: () => _openChat(s),
-                              onLongPress: () => _showActions(s),
-                            );
-                          },
-                        ),
-                ),
-              ],
+            const SizedBox(height: 8),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: sheetContext.tg.divider,
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
-            Positioned(
-              right: 16,
-              bottom: 20,
-              child: _NewChatFab(onTap: _newChat),
+            const SizedBox(height: 8),
+            ListTile(
+              title: Text(
+                '选择联系人',
+                style: TextStyle(
+                  color: sheetContext.tg.primaryText,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final c in store.contacts)
+                    ListTile(
+                      leading: TgAvatar(
+                        name: c.name,
+                        size: 40,
+                        colorSeed: c.seed,
+                      ),
+                      title: Text(
+                        c.name,
+                        style: TextStyle(color: sheetContext.tg.primaryText),
+                      ),
+                      onTap: () => Navigator.of(sheetContext).pop(c),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
           ],
         ),
       ),
     );
-  }
-
-  Widget _buildTabs(TgPalette p) {
-    return Container(
-      color: p.appBar,
-      height: 44,
-      child: Row(
-        children: List.generate(_tabs.length, (i) {
-          final selected = _tab == i;
-          return GestureDetector(
-            onTap: () => setState(() => _tab = i),
-            behavior: HitTestBehavior.opaque,
-            child: SizedBox(
-              width: 108,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  Expanded(
-                    child: Center(
-                      child: Text(
-                        _tabs[i],
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                          color: selected ? p.accent : p.secondaryText,
-                        ),
-                      ),
-                    ),
-                  ),
-                  AnimatedContainer(
-                    duration: TgMotion.fast,
-                    height: 3,
-                    margin: const EdgeInsets.symmetric(horizontal: 22),
-                    decoration: BoxDecoration(
-                      color: selected ? p.accent : Colors.transparent,
-                      borderRadius: const BorderRadius.vertical(top: Radius.circular(2)),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        }),
+    if (picked == null || !context.mounted) return;
+    final conversation = await store.openWith(picked);
+    if (!context.mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(conversationId: conversation.id),
       ),
     );
   }
 }
 
-class _TopBar extends StatelessWidget {
-  const _TopBar({
-    required this.searching,
-    required this.controller,
-    required this.onQuery,
-    required this.onToggleSearch,
-    required this.onCloseSearch,
-  });
-
-  final bool searching;
-  final TextEditingController controller;
-  final ValueChanged<String> onQuery;
-  final VoidCallback onToggleSearch;
-  final VoidCallback onCloseSearch;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.tg;
-    return Container(
-      color: p.appBar,
-      height: 56,
-      padding: const EdgeInsets.only(left: 4, right: 4),
-      child: Row(
-        children: [
-          if (searching)
-            IconButton(
-              onPressed: onCloseSearch,
-              icon: Icon(Icons.arrow_back, size: 22, color: p.primaryText),
-            )
-          else
-            const SizedBox(width: 12),
-          Expanded(
-            child: searching
-                ? TextField(
-                    controller: controller,
-                    autofocus: true,
-                    onChanged: onQuery,
-                    style: TextStyle(fontSize: 16, color: p.primaryText),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: '搜索会话与消息',
-                      filled: true,
-                      fillColor: p.searchField,
-                      contentPadding:
-                          const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(18),
-                        borderSide: BorderSide.none,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(18),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  )
-                : Text(
-                    'yu.ai',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w600,
-                      color: p.primaryText,
-                      letterSpacing: -0.2,
-                    ),
-                  ),
-          ),
-          if (!searching)
-            IconButton(
-              onPressed: onToggleSearch,
-              icon: Icon(Icons.search, size: 24, color: p.secondaryText),
-            ),
-        ],
+void _toast(BuildContext context, String message) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
       ),
     );
-  }
 }
 
-/// 会话行：76dp 高、56dp 头像、末条消息预览、时间、置顶图钉。
-class _DialogRow extends StatelessWidget {
-  const _DialogRow({
-    required this.session,
+class _ConversationRow extends StatelessWidget {
+  const _ConversationRow({
+    required this.conversation,
+    required this.title,
     required this.onTap,
-    required this.onLongPress,
   });
 
-  final ChatSession session;
+  final Conversation conversation;
+  final String title;
   final VoidCallback onTap;
-  final VoidCallback onLongPress;
 
   @override
   Widget build(BuildContext context) {
     final p = context.tg;
-    // 会话可能已经被「退役」从内存卸载，用元数据里存的预览兜底。
-    final last = session.messages.isEmpty ? null : session.messages.last;
-    final preview = last != null
-        ? (last.role.code == 'user' ? '我：${last.content}' : last.content)
-        : (session.lastPreview.isEmpty ? '还没有消息' : session.lastPreview);
-    final time = DateTime.fromMillisecondsSinceEpoch(session.updatedAtMs);
-
+    final hasUnread = conversation.unread > 0;
     return InkWell(
       onTap: onTap,
-      onLongPress: onLongPress,
-      highlightColor: p.pressedRow,
       child: SizedBox(
         height: TgSize.rowHeight,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Row(
             children: [
-              TgAvatar(name: session.title, size: TgSize.avatar),
+              TgAvatar(name: title, size: TgSize.avatar),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -382,24 +183,28 @@ class _DialogRow extends StatelessWidget {
                   children: [
                     Row(
                       children: [
-                        Flexible(
+                        Expanded(
                           child: Text(
-                            session.title,
+                            title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 16.5,
-                              fontWeight: FontWeight.w600,
                               color: p.primaryText,
-                              height: 1.2,
+                              fontSize: 16,
+                              fontWeight:
+                                  hasUnread ? FontWeight.w600 : FontWeight.w500,
                             ),
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        Text(
-                          TgTime.listTime(time),
-                          style: TextStyle(fontSize: 12, color: p.secondaryText),
-                        ),
+                        const SizedBox(width: 8),
+                        if (conversation.lastTimestampMs > 0)
+                          Text(
+                            TgTime.listTime(conversation.lastTime),
+                            style: TextStyle(
+                              color: hasUnread ? p.accent : p.secondaryText,
+                              fontSize: 12,
+                            ),
+                          ),
                       ],
                     ),
                     const SizedBox(height: 4),
@@ -407,41 +212,40 @@ class _DialogRow extends StatelessWidget {
                       children: [
                         Expanded(
                           child: Text(
-                            preview.replaceAll('\n', ' '),
+                            conversation.lastPreview.isEmpty
+                                ? '还没有消息'
+                                : conversation.lastPreview,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 15,
                               color: p.secondaryText,
-                              height: 1.2,
+                              fontSize: 14,
                             ),
                           ),
                         ),
-                        if (session.unreadCount > 0) ...[
+                        if (hasUnread) ...[
                           const SizedBox(width: 8),
                           Container(
                             constraints: const BoxConstraints(minWidth: 20),
-                            height: 20,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            alignment: Alignment.center,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
                             decoration: BoxDecoration(
-                              color: p.accent,
+                              color: p.badge,
                               borderRadius: BorderRadius.circular(10),
                             ),
                             child: Text(
-                              session.unreadCount > 99
+                              conversation.unread > 99
                                   ? '99+'
-                                  : '${session.unreadCount}',
+                                  : '${conversation.unread}',
+                              textAlign: TextAlign.center,
                               style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
                                 color: Colors.white,
+                                fontSize: 11,
+                                height: 1.4,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ),
-                        ] else if (session.pinned) ...[
-                          const SizedBox(width: 8),
-                          Icon(Icons.push_pin, size: 15, color: p.secondaryText),
                         ],
                       ],
                     ),
@@ -456,40 +260,9 @@ class _DialogRow extends StatelessWidget {
   }
 }
 
-class _NewChatFab extends StatelessWidget {
-  const _NewChatFab({required this.onTap});
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({required this.onCreate});
 
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.tg;
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 56,
-        height: 56,
-        decoration: BoxDecoration(
-          color: p.accent,
-          shape: BoxShape.circle,
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x33000000),
-              blurRadius: 8,
-              offset: Offset(0, 3),
-            ),
-          ],
-        ),
-        child: const Icon(Icons.edit_outlined, size: 24, color: Colors.white),
-      ),
-    );
-  }
-}
-
-class _EmptyChats extends StatelessWidget {
-  const _EmptyChats({required this.searching, required this.onCreate});
-
-  final bool searching;
   final VoidCallback onCreate;
 
   @override
@@ -499,29 +272,35 @@ class _EmptyChats extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            searching ? Icons.search_off : Icons.forum_outlined,
-            size: 56,
-            color: p.secondaryText.withValues(alpha: 0.5),
+          Container(
+            width: 76,
+            height: 76,
+            decoration: BoxDecoration(
+              color: p.accentSoft,
+              borderRadius: BorderRadius.circular(24),
+            ),
+            child: Icon(Icons.forum_outlined, size: 34, color: p.accent),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 18),
           Text(
-            searching ? '没有匹配的会话' : '还没有会话',
-            style: TextStyle(fontSize: 16, color: p.primaryText),
+            '还没有会话',
+            style: TextStyle(
+              color: p.primaryText,
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+            ),
           ),
           const SizedBox(height: 6),
           Text(
-            searching ? '换个关键词试试' : '点右下角开始第一段对话',
-            style: TextStyle(fontSize: 13, color: p.secondaryText),
+            '先去通讯录添加联系人，再开始聊天',
+            style: TextStyle(color: p.secondaryText, fontSize: 14),
           ),
-          if (!searching) ...[
-            const SizedBox(height: 18),
-            FilledButton.icon(
-              onPressed: onCreate,
-              icon: const Icon(Icons.add, size: 18),
-              label: const Text('新建对话'),
-            ),
-          ],
+          const SizedBox(height: 18),
+          TextButton.icon(
+            onPressed: onCreate,
+            icon: Icon(Icons.add, size: 18, color: p.accent),
+            label: Text('开始聊天', style: TextStyle(color: p.accent)),
+          ),
         ],
       ),
     );
