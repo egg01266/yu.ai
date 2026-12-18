@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/net/file_transfer.dart';
 import '../core/net/oct_client.dart';
+import '../core/net/text_control.dart';
 import '../models/chat_group.dart';
 import '../models/conversation.dart';
 import '../models/message.dart';
@@ -445,6 +446,19 @@ class ImClient extends ChangeNotifier {
     final text = (frame['text'] as String?) ?? '';
     final msgId = (frame['msg_id'] as String?) ?? '';
 
+    // 撤回指令：不落消息，只把被撤回的那条改成本地占位。
+    final recallId = TextControl.parseRecall(text);
+    if (recallId != null) {
+      store.recallMessage(conversation.id, recallId);
+      _trackOfflineId(frame);
+      notifyListeners();
+      return;
+    }
+
+    // 引用回复：文本约定里带上「谁 + 摘要」，本地拆出来渲染成引用块。
+    final quote = TextControl.parseQuote(text);
+    final body = quote?.body ?? text;
+
     final added = store.addMessage(
       conversation.id,
       Message(
@@ -452,12 +466,14 @@ class ImClient extends ChangeNotifier {
         msgId: msgId,
         outgoing: false,
         kind: MessageKind.text,
-        content: text,
+        content: body,
         timestampMs: timestampMs,
         queued: frame['queued'] == true,
         v: v,
+        replyName: quote?.name,
+        replyExcerpt: quote?.excerpt,
       ),
-      preview: text,
+      preview: body,
       unread: activeConversationId != conversation.id,
     );
     if (added && activeConversationId == conversation.id) {
@@ -490,6 +506,17 @@ class ImClient extends ChangeNotifier {
       store.ensureContact(from, name: name);
     }
 
+    final recallId = TextControl.parseRecall(text);
+    if (recallId != null) {
+      store.recallMessage(conversation.id, recallId);
+      _trackOfflineId(frame);
+      notifyListeners();
+      return;
+    }
+
+    final quote = TextControl.parseQuote(text);
+    final body = quote?.body ?? text;
+
     final added = store.addMessage(
       conversation.id,
       Message(
@@ -497,11 +524,14 @@ class ImClient extends ChangeNotifier {
         msgId: msgId,
         outgoing: false,
         kind: MessageKind.text,
-        content: text,
+        content: body,
         timestampMs: timestampMs,
         queued: frame['queued'] == true,
+        replyName: quote?.name,
+        replyExcerpt: quote?.excerpt,
+        senderName: name.isEmpty ? null : name,
       ),
-      preview: name.isEmpty ? text : '$name：$text',
+      preview: name.isEmpty ? body : '$name：$body',
       unread: activeConversationId != conversation.id,
     );
     if (added && activeConversationId == conversation.id) {

@@ -7,6 +7,7 @@ import '../../models/contact.dart';
 import '../../models/conversation.dart';
 import '../../state/chat_store.dart';
 import '../chat/chat_screen.dart';
+import '../search/search_screen.dart';
 
 /// 会话列表。
 class HomeScreen extends StatelessWidget {
@@ -34,6 +35,13 @@ class HomeScreen extends StatelessWidget {
           ),
         ),
         actions: [
+          IconButton(
+            tooltip: '搜索',
+            icon: Icon(Icons.search, color: p.secondaryText),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const SearchScreen()),
+            ),
+          ),
           IconButton(
             tooltip: '新建聊天',
             icon: Icon(Icons.edit_outlined, color: p.secondaryText),

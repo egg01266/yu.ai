@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../core/media/media_bridge.dart';
 import '../../core/media/media_store.dart';
 import '../../core/net/frames.dart';
+import '../../core/net/text_control.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
 import '../../models/contact.dart';
@@ -23,9 +24,16 @@ import 'select_actions.dart';
 ///
 /// 发消息不在这里等网络：交给 [Outbox]，页面销毁、切后台都不影响发送。
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.conversationId});
+  const ChatScreen({
+    super.key,
+    required this.conversationId,
+    this.focusMsgId,
+  });
 
   final String conversationId;
+
+  /// 从全局搜索进来时带上的消息 id，页面会尽力滚到那一条并短暂高亮。
+  final String? focusMsgId;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -39,6 +47,12 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _selecting = false;
   final Set<String> _selected = {};
 
+  /// 当前正在引用的消息（发送后清空）。
+  Message? _replyTarget;
+
+  /// 高亮一条从搜索跳过来的消息。
+  String? _highlightId;
+
   @override
   void initState() {
     super.initState();
@@ -46,7 +60,13 @@ class _ChatScreenState extends State<ChatScreen> {
     final im = context.read<ImClient>();
     im.activeConversationId = widget.conversationId;
     context.read<ChatStore>().markRead(widget.conversationId);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (widget.focusMsgId == null) {
+        _jumpToBottom();
+      } else {
+        _focusOn(widget.focusMsgId!);
+      }
+    });
   }
 
   @override
@@ -72,6 +92,87 @@ class _ChatScreenState extends State<ChatScreen> {
     _scroll.jumpTo(_scroll.position.maxScrollExtent);
   }
 
+  // ---------------------------------------------------------------- 搜索定位
+
+  /// 每条气泡的 key，用来把搜索命中的那条滚进视野。
+  final Map<String, GlobalKey> _bubbleKeys = {};
+
+  String _keyOfMessage(Message message) =>
+      message.msgId.isNotEmpty ? message.msgId : message.id;
+
+  GlobalKey _keyFor(Message message) =>
+      _bubbleKeys.putIfAbsent(_keyOfMessage(message), () => GlobalKey());
+
+  /// 从全局搜索进来：逐轮逼近目标消息，再滚到视野中间并短暂高亮。
+  void _focusOn(String msgId) {
+    final messages = context.read<ChatStore>().messagesOf(widget.conversationId);
+    final targetIndex = messages.indexWhere((m) => m.msgId == msgId);
+    if (targetIndex < 0) {
+      _jumpToBottom();
+      return;
+    }
+    setState(() => _highlightId = msgId);
+
+    var tries = 0;
+    void clearHighlight() {
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted) setState(() => _highlightId = null);
+      });
+    }
+
+    void settle() {
+      if (!mounted) return;
+      if (!_scroll.hasClients) {
+        if (tries++ < 8) {
+          Future.delayed(const Duration(milliseconds: 80), settle);
+        }
+        return;
+      }
+
+      final targetContext = _bubbleKeys[msgId]?.currentContext;
+      if (targetContext != null) {
+        Scrollable.ensureVisible(
+          targetContext,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 220),
+        );
+        clearHighlight();
+        return;
+      }
+
+      if (tries++ >= 8) {
+        clearHighlight();
+        return;
+      }
+
+      // 找一条已经建出来的气泡，判断该往上还是往下走。
+      int? nearIndex;
+      for (var i = 0; i < messages.length; i++) {
+        final ctx = _bubbleKeys[_keyOfMessage(messages[i])]?.currentContext;
+        if (ctx == null) continue;
+        if (nearIndex == null ||
+            (i - targetIndex).abs() < (nearIndex - targetIndex).abs()) {
+          nearIndex = i;
+        }
+      }
+
+      final maxExtent = _scroll.position.maxScrollExtent;
+      final average = messages.isEmpty ? 0.0 : maxExtent / messages.length;
+      final double next;
+      if (nearIndex == null) {
+        next = maxExtent * targetIndex / (messages.length - 1).clamp(1, 1 << 30);
+      } else {
+        var delta = (targetIndex - nearIndex) * average;
+        if (delta.abs() < average) delta = targetIndex > nearIndex ? average : -average;
+        next = _scroll.offset + delta;
+      }
+      _scroll.jumpTo(next.clamp(0.0, maxExtent));
+      Future.delayed(const Duration(milliseconds: 70), settle);
+    }
+
+    Future.delayed(const Duration(milliseconds: 150), settle);
+  }
+
   void _toast(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -91,9 +192,16 @@ class _ChatScreenState extends State<ChatScreen> {
     final text = _input.text.trim();
     if (text.isEmpty) return;
     final outbox = context.read<Outbox>();
+    final reply = _replyTarget;
     _input.clear();
+    setState(() => _replyTarget = null);
     try {
-      await outbox.sendText(widget.conversationId, text);
+      await outbox.sendText(
+        widget.conversationId,
+        text,
+        replyName: reply == null ? null : _senderNameOf(reply),
+        replyExcerpt: reply == null ? null : _excerptOf(reply),
+      );
     } on OctProtocolException catch (e) {
       _toast(e.message);
     } catch (e) {
@@ -209,6 +317,177 @@ class _ChatScreenState extends State<ChatScreen> {
     ));
   }
 
+  // ---------------------------------------------------------------- 单条操作
+
+  static const _recallWindow = Duration(minutes: 2);
+
+  String _senderNameOf(Message message) {
+    if (message.outgoing) {
+      final name = context.read<ImClient>().selfName;
+      return name.isEmpty ? '我' : name;
+    }
+    if (message.senderName != null && message.senderName!.isNotEmpty) {
+      return message.senderName!;
+    }
+    final conversation =
+        context.read<ChatStore>().conversationOf(widget.conversationId);
+    return conversation == null
+        ? '对方'
+        : context.read<ChatStore>().titleOf(conversation);
+  }
+
+  String _excerptOf(Message message) => switch (message.kind) {
+        MessageKind.text => TextControl.excerptOf(message.content),
+        MessageKind.image => '[图片]',
+        MessageKind.video => '[视频]',
+        MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
+      };
+
+  bool _canRecall(Message message) {
+    if (!message.outgoing || message.recalled || message.msgId.isEmpty) {
+      return false;
+    }
+    if (message.state != DeliveryState.sent) return true; // 还没真正发出去
+    final age = DateTime.now().difference(message.time);
+    return age <= _recallWindow;
+  }
+
+  Future<void> _showMessageMenu(Message message) async {
+    if (message.recalled) return;
+    final p = context.tg;
+    final isText = message.kind == MessageKind.text;
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: p.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            if (isText)
+              _menuItem(sheetContext, Icons.reply, '回复', 'reply'),
+            if (isText)
+              _menuItem(sheetContext, Icons.copy, '复制', 'copy'),
+            _menuItem(sheetContext, Icons.forward, '转发', 'forward'),
+            _menuItem(sheetContext, Icons.bookmark_border, '收藏', 'favorite'),
+            if (!isText)
+              _menuItem(sheetContext, Icons.download_outlined, '保存', 'save'),
+            if (_canRecall(message))
+              _menuItem(
+                sheetContext,
+                message.state == DeliveryState.sent
+                    ? Icons.undo
+                    : Icons.cancel_outlined,
+                message.state == DeliveryState.sent ? '撤回' : '取消发送',
+                'recall',
+                danger: message.state == DeliveryState.sent,
+              ),
+            _menuItem(sheetContext, Icons.checklist, '多选', 'select'),
+            _menuItem(
+              sheetContext,
+              Icons.delete_outline,
+              '删除',
+              'delete',
+              danger: true,
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (action == null || !mounted) return;
+
+    switch (action) {
+      case 'reply':
+        setState(() => _replyTarget = message);
+        break;
+      case 'copy':
+        await copyText(context, message.content);
+        break;
+      case 'forward':
+        await _forwardMessages([message]);
+        break;
+      case 'favorite':
+        await _favoriteMessages([message]);
+        break;
+      case 'save':
+        await _saveMessages([message]);
+        break;
+      case 'recall':
+        await _recall(message);
+        break;
+      case 'select':
+        _enterSelect(message);
+        break;
+      case 'delete':
+        await _deleteMessages([message]);
+        break;
+    }
+  }
+
+  Widget _menuItem(
+    BuildContext sheetContext,
+    IconData icon,
+    String title,
+    String action, {
+    bool danger = false,
+  }) {
+    final p = sheetContext.tg;
+    final color = danger ? p.danger : p.primaryText;
+    return ListTile(
+      dense: true,
+      leading: Icon(icon, size: 20, color: danger ? p.danger : p.accent),
+      title: Text(title, style: TextStyle(color: color, fontSize: 15)),
+      onTap: () => Navigator.of(sheetContext).pop(action),
+    );
+  }
+
+  Future<void> _recall(Message message) async {
+    final outbox = context.read<Outbox>();
+    final store = context.read<ChatStore>();
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('撤回消息'),
+        content: const Text('撤回后对方会看到“撤回了一条消息”，内容不再显示。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('撤回'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    // 还没发出去：直接从队列里丢掉，对方什么都没收到。
+    if (outbox.itemOf(message.msgId) != null) {
+      await outbox.drop(message.msgId);
+      return;
+    }
+
+    try {
+      await outbox.sendControl(
+        widget.conversationId,
+        TextControl.recall(message.msgId),
+      );
+      store.recallMessage(widget.conversationId, message.msgId);
+    } on OctProtocolException catch (e) {
+      _toast('撤回失败：${e.message}');
+    } catch (e) {
+      _toast('撤回失败：$e');
+    }
+  }
+
   // ---------------------------------------------------------------- 多选
 
   void _enterSelect(Message message) {
@@ -260,9 +539,13 @@ class _ChatScreenState extends State<ChatScreen> {
   // ---------------------------------------------------------------- 批量操作
 
   Future<void> _forwardSelected() async {
-    final store = context.read<ChatStore>();
-    final messages = _selectedMessages(store);
+    final messages = _selectedMessages(context.read<ChatStore>());
+    await _forwardMessages(messages);
+  }
+
+  Future<void> _forwardMessages(List<Message> messages) async {
     if (messages.isEmpty) return;
+    final store = context.read<ChatStore>();
     final conversation = store.conversationOf(widget.conversationId);
 
     final result = await showForwardSheet(
@@ -283,7 +566,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final source = conversation == null ? '聊天' : store.titleOf(conversation);
       final lines = <String>[];
       for (final message in messages) {
-        lines.add('${message.outgoing ? '我' : '对方'}：${_plainText(message)}');
+        lines.add('${_senderNameOf(message)}：${_plainText(message)}');
       }
       try {
         await outbox.sendText(
@@ -330,10 +613,13 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _favoriteSelected() async {
+    await _favoriteMessages(_selectedMessages(context.read<ChatStore>()));
+  }
+
+  Future<void> _favoriteMessages(List<Message> messages) async {
+    if (messages.isEmpty) return;
     final store = context.read<ChatStore>();
     final favorites = context.read<FavoritesStore>();
-    final messages = _selectedMessages(store);
-    if (messages.isEmpty) return;
     final conversation = store.conversationOf(widget.conversationId);
     final title = conversation == null ? '聊天' : store.titleOf(conversation);
 
@@ -343,7 +629,7 @@ class _ChatScreenState extends State<ChatScreen> {
         message: message,
         conversationId: widget.conversationId,
         conversationTitle: title,
-        sender: message.outgoing ? '我' : '对方',
+        sender: _senderNameOf(message),
       );
       if (ok) added++;
     }
@@ -367,7 +653,10 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _saveSelected() async {
-    final messages = _selectedMessages(context.read<ChatStore>());
+    await _saveMessages(_selectedMessages(context.read<ChatStore>()));
+  }
+
+  Future<void> _saveMessages(List<Message> messages) async {
     final attachments =
         messages.where((m) => m.kind != MessageKind.text).toList();
     if (attachments.isEmpty) {
@@ -392,16 +681,23 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _deleteSelected() async {
+    await _deleteMessages(_selectedMessages(context.read<ChatStore>()));
+  }
+
+  Future<void> _deleteMessages(List<Message> messages) async {
+    if (messages.isEmpty) return;
     final store = context.read<ChatStore>();
     final outbox = context.read<Outbox>();
-    final messages = _selectedMessages(store);
-    if (messages.isEmpty) return;
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('删除消息'),
-        content: Text('在本机删除选中的 ${messages.length} 条消息？对方那边不受影响。'),
+        content: Text(
+          messages.length == 1
+              ? '在本机删除这条消息？对方那边不受影响。'
+              : '在本机删除选中的 ${messages.length} 条消息？对方那边不受影响。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -614,6 +910,9 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _buildMessageList(List<Message> messages) {
     final rows = <Widget>[];
+    final groupChat =
+        context.read<ChatStore>().conversationOf(widget.conversationId)?.isGroup ??
+            false;
     DateTime? lastDay;
     for (final message in messages) {
       final day = DateTime(
@@ -627,9 +926,13 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       final key = message.msgId.isNotEmpty ? message.msgId : message.id;
       rows.add(_Bubble(
+        key: _keyFor(message),
         message: message,
         selected: _selecting && _selected.contains(key),
         selecting: _selecting,
+        highlight: _highlightId != null && _highlightId == message.msgId,
+        showSender: groupChat && !message.outgoing,
+        senderName: message.senderName,
         onTap: () {
           if (_selecting) {
             _toggleSelect(message);
@@ -637,7 +940,7 @@ class _ChatScreenState extends State<ChatScreen> {
             _openMessage(message);
           }
         },
-        onLongPress: () => _enterSelect(message),
+        onLongPress: () => _showMessageMenu(message),
       ));
     }
 
@@ -658,9 +961,13 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       child: SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
-          child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_replyTarget != null) _replyBanner(context, _replyTarget!),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+              child: Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               IconButton(
@@ -708,6 +1015,64 @@ class _ChatScreenState extends State<ChatScreen> {
                     color: _canSend ? Colors.white : p.secondaryText,
                   ),
                 ),
+              ),
+            ],
+          ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 输入框上方的「正在回复 xxx」条。
+  Widget _replyBanner(BuildContext context, Message target) {
+    final p = context.tg;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 8, 8, 0),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(width: 3, color: p.accent),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        '回复 ${_senderNameOf(target)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: p.accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _excerptOf(target),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: p.secondaryText, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: Icon(Icons.close, size: 18, color: p.secondaryText),
+                onPressed: () => setState(() => _replyTarget = null),
+                tooltip: '取消回复',
               ),
             ],
           ),
@@ -789,11 +1154,15 @@ class _ChatScreenState extends State<ChatScreen> {
 
 class _Bubble extends StatelessWidget {
   const _Bubble({
+    super.key,
     required this.message,
     required this.selected,
     required this.selecting,
     required this.onTap,
     required this.onLongPress,
+    this.highlight = false,
+    this.showSender = false,
+    this.senderName,
   });
 
   final Message message;
@@ -802,6 +1171,13 @@ class _Bubble extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
+  /// 从搜索跳转过来时的短暂高亮。
+  final bool highlight;
+
+  /// 群聊里显示发送者昵称。
+  final bool showSender;
+  final String? senderName;
+
   @override
   Widget build(BuildContext context) {
     final p = context.tg;
@@ -809,6 +1185,32 @@ class _Bubble extends StatelessWidget {
     final bg = out ? p.outBubble : p.inBubble;
     final fg = out ? p.outBubbleText : p.inBubbleText;
     final timeColor = out ? p.outTime : p.inTime;
+
+    if (message.recalled) {
+      return Align(
+        alignment: out ? Alignment.centerRight : Alignment.centerLeft,
+        child: GestureDetector(
+          onLongPress: onLongPress,
+          onTap: onTap,
+          child: Container(
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: p.surface.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              out ? '你撤回了一条消息' : '${senderName ?? '对方'}撤回了一条消息',
+              style: TextStyle(
+                color: p.secondaryText,
+                fontSize: 12,
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return Align(
       alignment: out ? Alignment.centerRight : Alignment.centerLeft,
@@ -833,7 +1235,7 @@ class _Bubble extends StatelessWidget {
                 out ? TgSize.bubbleRadius / 3 : TgSize.bubbleRadius,
               ),
             ),
-            border: selected
+            border: selected || highlight
                 ? Border.all(color: p.accent, width: 2)
                 : null,
             boxShadow: [
@@ -847,6 +1249,20 @@ class _Bubble extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
+              if (showSender && (senderName?.isNotEmpty ?? false)) ...[
+                Text(
+                  senderName!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.accent,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+              ],
+              if (message.replyExcerpt != null) _quote(context, p, fg),
               _content(context, fg),
               const SizedBox(height: 3),
               Row(
@@ -877,6 +1293,57 @@ class _Bubble extends StatelessWidget {
                     Icon(Icons.check_circle, size: 13, color: p.accent),
                   ],
                 ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 气泡里的引用块：谁 + 原文摘要。
+  Widget _quote(BuildContext context, TgPalette p, Color fg) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        width: 200,
+        margin: const EdgeInsets.only(bottom: 5),
+        color: (p.isDark ? Colors.white : Colors.black).withValues(alpha: 0.07),
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(width: 2.5, color: p.accent),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(7, 4, 7, 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        message.replyName ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: p.accent,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        message.replyExcerpt ?? '',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: fg.withValues(alpha: 0.85),
+                          fontSize: 12.5,
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),

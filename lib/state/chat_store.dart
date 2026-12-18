@@ -455,6 +455,89 @@ class ChatStore extends ChangeNotifier {
     return null;
   }
 
+  /// 把一条消息标成「已撤回」：清空内容，只留占位行。
+  ///
+  /// 协议没有撤回帧，对端收到 `【撤回】msg_id` 控制文本后也走这里，
+  /// 因此「我撤回」和「对方撤回」共用同一套本地状态。
+  bool recallMessage(String conversationId, String msgId) {
+    final list = _messages[conversationId];
+    if (list == null || msgId.isEmpty) return false;
+    for (final message in list) {
+      if (message.msgId != msgId) continue;
+      if (message.recalled) return true;
+      message
+        ..recalled = true
+        ..content = ''
+        ..fileName = null;
+
+      final conversation = _conversations[conversationId];
+      if (conversation != null &&
+          message.timestampMs >= conversation.lastTimestampMs) {
+        conversation.lastPreview =
+            message.outgoing ? '你撤回了一条消息' : '撤回了一条消息';
+        AppDatabase.instance.conversations.put(
+          conversationId,
+          conversation.toMap(),
+        );
+      }
+      _persistMessages(conversationId);
+      notifyListeners();
+      return true;
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------- 搜索
+
+  /// 全文搜索本机消息（新的优先），只搜文本。
+  List<MessageHit> searchMessages(String query, {int limit = 80}) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    final hits = <MessageHit>[];
+    for (final entry in _messages.entries) {
+      final conversation = _conversations[entry.key];
+      if (conversation == null) continue;
+      final list = entry.value;
+      for (var i = list.length - 1; i >= 0; i--) {
+        final message = list[i];
+        if (message.recalled || message.kind != MessageKind.text) continue;
+        if (!message.content.toLowerCase().contains(q)) continue;
+        hits.add(MessageHit(
+          conversation: conversation,
+          message: message,
+          title: titleOf(conversation),
+        ));
+        if (hits.length >= limit) {
+          hits.sort((a, b) => b.message.timestampMs.compareTo(a.message.timestampMs));
+          return hits;
+        }
+      }
+    }
+    hits.sort((a, b) => b.message.timestampMs.compareTo(a.message.timestampMs));
+    return hits;
+  }
+
+  List<Contact> searchContacts(String query) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    return contacts
+        .where((c) =>
+            c.displayName.toLowerCase().contains(q) ||
+            c.uid.toLowerCase().contains(q) ||
+            c.note.toLowerCase().contains(q))
+        .toList(growable: false);
+  }
+
+  List<ChatGroup> searchGroups(String query) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    return groups
+        .where((g) =>
+            g.name.toLowerCase().contains(q) ||
+            g.id.toLowerCase().contains(q))
+        .toList(growable: false);
+  }
+
   /// 本地删除若干条消息（只影响本机，不通知服务端）。
   void deleteMessages(String conversationId, Set<String> msgIds) {
     final list = _messages[conversationId];
@@ -490,10 +573,26 @@ class ChatStore extends ChangeNotifier {
     );
   }
 
-  static String _previewOf(Message message) => switch (message.kind) {
-        MessageKind.text => message.content,
-        MessageKind.image => '[图片]',
-        MessageKind.video => '[视频]',
-        MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
-      };
+  static String _previewOf(Message message) {
+    if (message.recalled) return '撤回了一条消息';
+    return switch (message.kind) {
+      MessageKind.text => message.content,
+      MessageKind.image => '[图片]',
+      MessageKind.video => '[视频]',
+      MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
+    };
+  }
+}
+
+/// 一条消息搜索结果：带上所属会话，点开直接进对应聊天。
+class MessageHit {
+  const MessageHit({
+    required this.conversation,
+    required this.message,
+    required this.title,
+  });
+
+  final Conversation conversation;
+  final Message message;
+  final String title;
 }

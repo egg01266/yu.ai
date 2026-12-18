@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/media/media_store.dart';
 import '../core/net/frames.dart';
+import '../core/net/text_control.dart';
 import '../core/storage/app_database.dart';
 import '../models/message.dart';
 import 'chat_store.dart';
@@ -120,7 +121,15 @@ class Outbox extends ChangeNotifier {
   // ---------------------------------------------------------------- 入队
 
   /// 发送文本：立刻落一条本地消息并返回，网络发送交给 worker。
-  Future<void> sendText(String conversationId, String text) async {
+  ///
+  /// 带 [replyName] / [replyExcerpt] 时按文本约定拼一个引用头再发；
+  /// 本地消息只存正文 + 引用元数据，界面上渲染成引用块。
+  Future<void> sendText(
+    String conversationId,
+    String text, {
+    String? replyName,
+    String? replyExcerpt,
+  }) async {
     final error = validateText(text);
     if (error != null) throw OctProtocolException(error);
 
@@ -132,6 +141,13 @@ class Outbox extends ChangeNotifier {
     if (conversation.isGroup && content.runes.length > OctLimits.maxTextRunes) {
       throw OctProtocolException('消息太长');
     }
+
+    final quoteName = replyName?.trim() ?? '';
+    final quoteText = replyExcerpt?.trim() ?? '';
+    final hasQuote = quoteName.isNotEmpty && quoteText.isNotEmpty;
+    final wire = hasQuote
+        ? '${TextControl.quoteHeader(quoteName, quoteText)}\n$content'
+        : content;
 
     final msgId = OctFrames.newMsgId();
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -146,6 +162,8 @@ class Outbox extends ChangeNotifier {
         content: content,
         timestampMs: now,
         state: DeliveryState.queued,
+        replyName: hasQuote ? quoteName : null,
+        replyExcerpt: hasQuote ? quoteText : null,
       ),
       preview: content,
     );
@@ -154,10 +172,27 @@ class Outbox extends ChangeNotifier {
       msgId: msgId,
       conversationId: conversationId,
       kind: MessageKind.text,
-      text: content,
+      text: wire,
       createdAtMs: now,
     );
     await _enqueue(item);
+  }
+
+  /// 发一条不出现在会话里的控制文本（目前只有撤回指令）。
+  ///
+  /// 控制消息不进本地消息表，所以断线重试、重连复活走的是同一套队列。
+  Future<void> sendControl(String conversationId, String text) async {
+    if (store.conversationOf(conversationId) == null) {
+      throw OctProtocolException('会话不存在');
+    }
+    final msgId = OctFrames.newMsgId();
+    await _enqueue(OutboxItem(
+      msgId: msgId,
+      conversationId: conversationId,
+      kind: MessageKind.text,
+      text: text,
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+    ));
   }
 
   /// 发送刚选好的附件（已在应用目录里）。
