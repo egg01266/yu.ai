@@ -182,18 +182,28 @@ class ImClient extends ChangeNotifier {
     if (!account.canResume) {
       throw OctProtocolException('登录已失效，请重新登录');
     }
-    await _connect(
-      host: account.host,
-      port: account.port,
-      inviteToken: account.inviteToken,
-      guest: account.username.isEmpty,
-      hello: {
-        't': 'hello',
-        'v': 2,
-        'auth_action': 'session',
-        'session': account.sessionToken,
-      },
-    );
+    try {
+      await _connect(
+        host: account.host,
+        port: account.port,
+        inviteToken: account.inviteToken,
+        guest: account.username.isEmpty,
+        hello: {
+          't': 'hello',
+          'v': 2,
+          'auth_action': 'session',
+          'session': account.sessionToken,
+        },
+      );
+    } on OctProtocolException catch (e) {
+      // 服务端明确拒绝（会话过期 / 账号不存在）：清掉本地 token，
+      // 让界面回到登录页重新登录，而不是停在连不上的主界面。
+      if (e.code != null) {
+        await account.clearSession();
+        notifyListeners();
+      }
+      rethrow;
+    }
   }
 
   Future<void> _connect({
@@ -272,7 +282,8 @@ class ImClient extends ChangeNotifier {
       );
 
       await _applyWelcome(welcome, guest: guest);
-      _helloCompleter = null;    } catch (e) {
+      _helloCompleter = null;
+    } catch (e) {
       lastError = e is OctProtocolException ? e.message : '$e';
       status = ImStatus.offline;
       await _teardown();
