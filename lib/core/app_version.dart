@@ -2,6 +2,6 @@
 class AppVersion {
   const AppVersion._();
 
-  static const String versionName = '2.0.0';
-  static const int versionCode = 4;
+  static const String versionName = '2.4.1';
+  static const int versionCode = 9;
 }

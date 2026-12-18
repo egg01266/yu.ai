@@ -8,6 +8,7 @@ import '../../core/ui/tg_widgets.dart';
 import '../../core/ui/update_dialog.dart';
 import '../../state/chat_store.dart';
 import '../../state/favorites_store.dart';
+import '../../core/net/oct_client.dart';
 import '../../state/im_client.dart';
 import '../../state/settings_controller.dart';
 import '../favorites/favorites_screen.dart';
@@ -93,6 +94,11 @@ class MineScreen extends StatelessWidget {
           ),
           _Group(
             children: [
+              _Row(
+                title: '昵称',
+                value: im.selfName.isEmpty ? '未设置' : im.selfName,
+                onTap: () => _editName(context, im),
+              ),
               _Row(
                 title: '服务器',
                 value: '${im.account.host}:${im.account.port}',
@@ -197,6 +203,52 @@ class MineScreen extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  /// 改昵称：默认叫 OctChat，随时可改，改完服务端会同步给其他在线端。
+  Future<void> _editName(BuildContext context, ImClient im) async {
+    final controller = TextEditingController(text: im.selfName);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: dialogContext.tg.surface,
+        title: Text('修改昵称',
+            style: TextStyle(color: dialogContext.tg.primaryText)),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 24,
+          style: TextStyle(color: dialogContext.tg.primaryText),
+          decoration: const InputDecoration(hintText: '1–24 个字'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text('取消',
+                style: TextStyle(color: dialogContext.tg.secondaryText)),
+          ),
+          TextButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(controller.text.trim()),
+            child: Text('保存',
+                style: TextStyle(color: dialogContext.tg.accent)),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (name == null || name.isEmpty) return;
+    try {
+      await im.setName(name);
+    } on OctProtocolException catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('改名失败：$e')));
+    }
   }
 
   Future<void> _logout(BuildContext context, ImClient im) async {

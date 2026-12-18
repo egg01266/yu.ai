@@ -411,6 +411,16 @@ class ImClient extends ChangeNotifier {
         _onReadReceipt(frame);
         break;
 
+      case 'friend.name':
+        // 别人改了昵称：把我的通讯录和消息里的旧名字刷新掉。
+        final who = (frame['from'] as String?)?.trim() ?? '';
+        final next = (frame['name'] as String?)?.trim() ?? '';
+        if (who.isNotEmpty && next.isNotEmpty) {
+          store.ensureContact(who, name: next);
+          notifyListeners();
+        }
+        break;
+
       case 'groups':
         final raw = frame['groups'];
         if (raw is List) {
@@ -853,6 +863,17 @@ class ImClient extends ChangeNotifier {
       conversationId = Conversation.dmId(peer);
     }
     store.applyReadCursor(conversationId, by: reader, uptoSeq: upto);
+  }
+
+  /// 改自己的昵称（1–24 字），服务端会推给其他在线端。
+  Future<void> setName(String name) async {
+    final client = _requireClient();
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw OctProtocolException('昵称不能为空');
+    final frame = await client.request({'t': 'name.set', 'name': trimmed});
+    account.name = (frame['name'] as String?) ?? trimmed;
+    account.save();
+    notifyListeners();
   }
 
   // ---------------------------------------------------------------- 群

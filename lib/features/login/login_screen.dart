@@ -26,7 +26,6 @@ class _LoginScreenState extends State<LoginScreen> {
   final _invite = TextEditingController();
   final _username = TextEditingController();
   final _password = TextEditingController();
-  final _nickname = TextEditingController();
 
   LoginMode _mode = LoginMode.login;
   bool _busy = false;
@@ -51,7 +50,7 @@ class _LoginScreenState extends State<LoginScreen> {
         title: const Text('让消息不断线'),
         content: const Text(
           '系统可能会在后台杀掉应用，导致收不到新消息。\n\n'
-          '建议到「设置 → 电池 → 电池优化」里把 yu.ai 设为「不优化」。\n'
+          '建议到「设置 → 电池 → 电池优化」里把 OctChat 设为「不优化」。\n'
           '这一步需要你自己在系统里操作，应用内无法代劳。',
         ),
         actions: [
@@ -72,7 +71,6 @@ class _LoginScreenState extends State<LoginScreen> {
       _invite,
       _username,
       _password,
-      _nickname,
     ]) {
       controller.dispose();
     }
@@ -106,7 +104,6 @@ class _LoginScreenState extends State<LoginScreen> {
         port: port,
         username: username,
         password: password,
-        name: _nickname.text.trim(),
         register: _mode == LoginMode.register,
         inviteToken: _invite.text.trim(),
       );
@@ -142,7 +139,7 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
             const SizedBox(height: 20),
             Text(
-              'yu.ai',
+              'OctChat',
               style: TextStyle(
                 color: p.primaryText,
                 fontSize: 26,
@@ -226,12 +223,6 @@ class _LoginScreenState extends State<LoginScreen> {
               hint: '6–64 位',
               obscure: true,
             ),
-            if (_mode == LoginMode.register)
-              _Field(
-                controller: _nickname,
-                label: '昵称（1–24 字）',
-                hint: '留空则用账号名',
-              ),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),

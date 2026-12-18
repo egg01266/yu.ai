@@ -140,7 +140,7 @@ class CrashPage extends StatelessWidget {
                     child: OutlinedButton(
                       onPressed: () async {
                         await Clipboard.setData(
-                            ClipboardData(text: 'yu.ai 崩溃信息\n$details'));
+                            ClipboardData(text: 'OctChat 崩溃信息\n$details'));
                         if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(content: Text('错误信息已复制')),
