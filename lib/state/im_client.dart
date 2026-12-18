@@ -345,6 +345,10 @@ class ImClient extends ChangeNotifier {
         _onIncomingGroup(frame);
         break;
 
+      case 'msg.deleted':
+        _onMessageDeleted(frame);
+        break;
+
       case 'groups':
         final raw = frame['groups'];
         if (raw is List) {
@@ -446,7 +450,8 @@ class ImClient extends ChangeNotifier {
     final text = (frame['text'] as String?) ?? '';
     final msgId = (frame['msg_id'] as String?) ?? '';
 
-    // 撤回指令：不落消息，只把被撤回的那条改成本地占位。
+    // 撤回指令：0.26.5 起服务端推 msg.deleted；这里保留老客户端
+    // 「【撤回】msg_id」文本约定的兼容解析。
     final recallId = TextControl.parseRecall(text);
     if (recallId != null) {
       store.recallMessage(conversation.id, recallId);
@@ -455,8 +460,9 @@ class ImClient extends ChangeNotifier {
       return;
     }
 
-    // 引用回复：文本约定里带上「谁 + 摘要」，本地拆出来渲染成引用块。
+    // 引用回复：优先用原生的 reply_* 字段；老客户端仍可能发文本约定头。
     final quote = TextControl.parseQuote(text);
+    final nativeReply = _nativeReplyOf(frame);
     final body = quote?.body ?? text;
 
     final added = store.addMessage(
@@ -470,14 +476,51 @@ class ImClient extends ChangeNotifier {
         timestampMs: timestampMs,
         queued: frame['queued'] == true,
         v: v,
-        replyName: quote?.name,
-        replyExcerpt: quote?.excerpt,
+        replyName: nativeReply?.name ?? quote?.name,
+        replyExcerpt: nativeReply?.excerpt ?? quote?.excerpt,
       ),
       preview: body,
       unread: activeConversationId != conversation.id,
     );
     if (added && activeConversationId == conversation.id) {
       store.markRead(conversation.id);
+    }
+    _trackOfflineId(frame);
+  }
+
+  /// 原生引用字段（0.26.5）；三个字段都空时返回 null。
+  ({String name, String excerpt})? _nativeReplyOf(Map<String, dynamic> frame) {
+    final excerpt = (frame['reply_excerpt'] as String?)?.trim() ?? '';
+    if (excerpt.isEmpty) return null;
+    final name = (frame['reply_name'] as String?)?.trim() ?? '';
+    return (name: name, excerpt: excerpt);
+  }
+
+  /// 服务端推 msg.deleted：按 msg_id 把本地那条改成撤回占位。
+  void _onMessageDeleted(Map<String, dynamic> frame) {
+    final msgId = (frame['msg_id'] as String?)?.trim() ?? '';
+    if (msgId.isEmpty) {
+      _trackOfflineId(frame);
+      return;
+    }
+    final gid = (frame['group'] as String?)?.trim() ?? '';
+    String conversationId;
+    if (gid.isNotEmpty) {
+      conversationId = Conversation.groupIdOf(gid);
+    } else {
+      final from = (frame['from'] as String?)?.trim() ?? '';
+      // 自己其他设备撤回时，对端在 to 里；对端撤回时，对端是 from。
+      final peer = from == store.selfUid
+          ? ((frame['to'] as String?) ?? '').trim()
+          : from;
+      if (peer.isEmpty) {
+        _trackOfflineId(frame);
+        return;
+      }
+      conversationId = Conversation.dmId(peer);
+    }
+    if (store.recallMessage(conversationId, msgId)) {
+      notifyListeners();
     }
     _trackOfflineId(frame);
   }
@@ -515,6 +558,7 @@ class ImClient extends ChangeNotifier {
     }
 
     final quote = TextControl.parseQuote(text);
+    final nativeReply = _nativeReplyOf(frame);
     final body = quote?.body ?? text;
 
     final added = store.addMessage(
@@ -527,8 +571,8 @@ class ImClient extends ChangeNotifier {
         content: body,
         timestampMs: timestampMs,
         queued: frame['queued'] == true,
-        replyName: quote?.name,
-        replyExcerpt: quote?.excerpt,
+        replyName: nativeReply?.name ?? quote?.name,
+        replyExcerpt: nativeReply?.excerpt ?? quote?.excerpt,
         senderName: name.isEmpty ? null : name,
       ),
       preview: name.isEmpty ? body : '$name：$body',
@@ -622,10 +666,14 @@ class ImClient extends ChangeNotifier {
   /// 发送一条文本（由 [Outbox] 调用；本方法不插消息、只管网络）。
   ///
   /// 返回 true 表示服务端只把消息写进了离线队列，对方还没在线收到。
+  /// 引用回复走原生 `reply_*` 字段（0.26.5）；老服务端会直接忽略。
   Future<bool> deliverText({
     required String conversationId,
     required String msgId,
     required String text,
+    String? replyTo,
+    String? replyName,
+    String? replyExcerpt,
   }) async {
     final client = _requireClient();
     final conversation = store.conversationOf(conversationId);
@@ -634,6 +682,13 @@ class ImClient extends ChangeNotifier {
     final content = text.trim();
     final now = DateTime.now().millisecondsSinceEpoch;
 
+    final reply = <String, dynamic>{
+      if ((replyTo ?? '').trim().isNotEmpty) 'reply_to': replyTo!.trim(),
+      if ((replyName ?? '').trim().isNotEmpty) 'reply_name': replyName!.trim(),
+      if ((replyExcerpt ?? '').trim().isNotEmpty)
+        'reply_excerpt': replyExcerpt!.trim(),
+    };
+
     final frame = conversation.isGroup
         ? await client.request({
             't': 'group.send',
@@ -641,6 +696,7 @@ class ImClient extends ChangeNotifier {
             'text': content,
             'msg_id': msgId,
             'seq': now,
+            ...reply,
           })
         : await client.request({
             't': 'dm',
@@ -649,6 +705,7 @@ class ImClient extends ChangeNotifier {
             'text': content,
             'msg_id': msgId,
             'seq': now,
+            ...reply,
           });
 
     final queued = frame['queued'] == true;
@@ -660,6 +717,22 @@ class ImClient extends ChangeNotifier {
       timestampMs: (frame['at'] as num?)?.toInt(),
     );
     return queued;
+  }
+
+  /// 撤回自己的消息：走原生 `msg.delete`，由服务端校验窗口与归属。
+  Future<void> deleteMessage({
+    required String conversationId,
+    required String msgId,
+  }) async {
+    final client = _requireClient();
+    final conversation = store.conversationOf(conversationId);
+    if (conversation == null) throw OctProtocolException('会话不存在');
+    await client.request({
+      't': 'msg.delete',
+      'msg_id': msgId,
+      if (conversation.isGroup) 'group': conversation.groupId,
+      if (!conversation.isGroup) 'to': conversation.peerUid,
+    });
   }
 
   // ---------------------------------------------------------------- 群

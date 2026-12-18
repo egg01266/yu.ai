@@ -199,6 +199,7 @@ class _ChatScreenState extends State<ChatScreen> {
       await outbox.sendText(
         widget.conversationId,
         text,
+        replyTo: reply == null ? null : reply.msgId,
         replyName: reply == null ? null : _senderNameOf(reply),
         replyExcerpt: reply == null ? null : _excerptOf(reply),
       );
@@ -476,10 +477,8 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     try {
-      await outbox.sendControl(
-        widget.conversationId,
-        TextControl.recall(message.msgId),
-      );
+      // 原生 msg.delete；老服务端会回「不认识的操作」，Outbox 里自动回退文本约定。
+      await outbox.recall(widget.conversationId, message.msgId);
       store.recallMessage(widget.conversationId, message.msgId);
     } on OctProtocolException catch (e) {
       _toast('撤回失败：${e.message}');

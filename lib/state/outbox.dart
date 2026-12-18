@@ -26,6 +26,11 @@ class OutboxItem {
   /// 文本消息的正文。
   final String text;
 
+  /// 引用回复的原生字段（0.26.5）；老服务端会在发送层回退成文本约定。
+  final String? replyTo;
+  final String? replyName;
+  final String? replyExcerpt;
+
   /// 附件在本机的路径。
   final String? path;
   final String? fileName;
@@ -42,6 +47,9 @@ class OutboxItem {
     required this.conversationId,
     required this.kind,
     this.text = '',
+    this.replyTo,
+    this.replyName,
+    this.replyExcerpt,
     this.path,
     this.fileName,
     this.mime,
@@ -54,11 +62,17 @@ class OutboxItem {
 
   bool get isText => kind == MessageKind.text;
 
+  bool get hasReply =>
+      (replyExcerpt ?? '').trim().isNotEmpty || (replyTo ?? '').trim().isNotEmpty;
+
   Map<String, dynamic> toMap() => {
         'msgId': msgId,
         'conversationId': conversationId,
         'kind': kind.name,
         'text': text,
+        'replyTo': replyTo,
+        'replyName': replyName,
+        'replyExcerpt': replyExcerpt,
         'path': path,
         'fileName': fileName,
         'mime': mime,
@@ -74,6 +88,9 @@ class OutboxItem {
           orElse: () => MessageKind.text,
         ),
         text: (m['text'] as String?) ?? '',
+        replyTo: m['replyTo'] as String?,
+        replyName: m['replyName'] as String?,
+        replyExcerpt: m['replyExcerpt'] as String?,
         path: m['path'] as String?,
         fileName: m['fileName'] as String?,
         mime: m['mime'] as String?,
@@ -122,11 +139,12 @@ class Outbox extends ChangeNotifier {
 
   /// 发送文本：立刻落一条本地消息并返回，网络发送交给 worker。
   ///
-  /// 带 [replyName] / [replyExcerpt] 时按文本约定拼一个引用头再发；
-  /// 本地消息只存正文 + 引用元数据，界面上渲染成引用块。
+  /// [replyTo]/[replyName]/[replyExcerpt] 是原生引用字段（0.26.5）；
+  /// 老服务端不认识这几个字段时会忽略，也不会报错。
   Future<void> sendText(
     String conversationId,
     String text, {
+    String? replyTo,
     String? replyName,
     String? replyExcerpt,
   }) async {
@@ -144,10 +162,7 @@ class Outbox extends ChangeNotifier {
 
     final quoteName = replyName?.trim() ?? '';
     final quoteText = replyExcerpt?.trim() ?? '';
-    final hasQuote = quoteName.isNotEmpty && quoteText.isNotEmpty;
-    final wire = hasQuote
-        ? '${TextControl.quoteHeader(quoteName, quoteText)}\n$content'
-        : content;
+    final quoteId = replyTo?.trim() ?? '';
 
     final msgId = OctFrames.newMsgId();
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -162,8 +177,8 @@ class Outbox extends ChangeNotifier {
         content: content,
         timestampMs: now,
         state: DeliveryState.queued,
-        replyName: hasQuote ? quoteName : null,
-        replyExcerpt: hasQuote ? quoteText : null,
+        replyName: quoteName.isEmpty ? null : quoteName,
+        replyExcerpt: quoteText.isEmpty ? null : quoteText,
       ),
       preview: content,
     );
@@ -172,13 +187,16 @@ class Outbox extends ChangeNotifier {
       msgId: msgId,
       conversationId: conversationId,
       kind: MessageKind.text,
-      text: wire,
+      text: content,
+      replyTo: quoteId.isEmpty ? null : quoteId,
+      replyName: quoteName.isEmpty ? null : quoteName,
+      replyExcerpt: quoteText.isEmpty ? null : quoteText,
       createdAtMs: now,
     );
     await _enqueue(item);
   }
 
-  /// 发一条不出现在会话里的控制文本（目前只有撤回指令）。
+  /// 发一条不出现在会话里的控制文本（老服务端撤回回退用）。
   ///
   /// 控制消息不进本地消息表，所以断线重试、重连复活走的是同一套队列。
   Future<void> sendControl(String conversationId, String text) async {
@@ -193,6 +211,23 @@ class Outbox extends ChangeNotifier {
       text: text,
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
     ));
+  }
+
+  /// 撤回一条已发出的消息。
+  ///
+  /// 优先走原生 `msg.delete`（服务端裁决 2 分钟窗口并广播）；
+  /// 服务端回「不认识的操作」说明它还是 0.26.3/0.26.4，回退到文本约定。
+  /// 撤回有时效，所以不走发送队列：离线时直接失败，让用户看到原因。
+  Future<void> recall(String conversationId, String msgId) async {
+    if (!im.online) {
+      throw OctProtocolException('未连接服务器，撤回需要在线');
+    }
+    try {
+      await im.deleteMessage(conversationId: conversationId, msgId: msgId);
+    } on OctProtocolException catch (e) {
+      if (!e.message.contains('不认识的操作')) rethrow;
+      await sendControl(conversationId, TextControl.recall(msgId));
+    }
   }
 
   /// 发送刚选好的附件（已在应用目录里）。
@@ -416,6 +451,9 @@ class Outbox extends ChangeNotifier {
           conversationId: item.conversationId,
           msgId: item.msgId,
           text: item.text,
+          replyTo: item.replyTo,
+          replyName: item.replyName,
+          replyExcerpt: item.replyExcerpt,
         );
       } else {
         final path = item.path;
