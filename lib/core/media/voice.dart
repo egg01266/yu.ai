@@ -101,6 +101,40 @@ class VoicePlay {
 
   final ValueNotifier<String?> playing = ValueNotifier<String?>(null);
 
+  /// 播放进度 / 总时长 / 拖动中的预览位置：语音进度条气泡用这三个值。
+  final ValueNotifier<Duration> position = ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<Duration> total = ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<Duration?> scrub = ValueNotifier<Duration?>(null);
+
+  bool _wired = false;
+
+  void _wire() {
+    if (_wired) return;
+    _wired = true;
+    _player.onPositionChanged.listen((value) {
+      if (playing.value == null || scrub.value != null) return;
+      position.value = value;
+    });
+    _player.onDurationChanged.listen((value) {
+      if (value > Duration.zero) total.value = value;
+    });
+  }
+
+  /// 拖动中只更新本地预览，松手才 seek。
+  void previewSeek(Duration value) => scrub.value = value;
+
+  Future<void> commitSeek() async {
+    final target = scrub.value;
+    scrub.value = null;
+    if (target == null) return;
+    position.value = target;
+    try {
+      await _player.seek(target);
+    } catch (_) {
+      // 个别格式不支持随机定位，忽略即可。
+    }
+  }
+
   /// 倍速档位：1× / 1.5× / 3×。
   static const List<double> rates = <double>[1.0, 1.5, 3.0];
 
@@ -130,13 +164,16 @@ class VoicePlay {
     }
   }
 
-  Future<void> toggle(String key, String path) async {
+  Future<void> toggle(String key, String path, {int hintMs = 0}) async {
     if (playing.value == key) {
       await stop();
       return;
     }
     await stop();
     try {
+      _wire();
+      position.value = Duration.zero;
+      total.value = Duration(milliseconds: hintMs);
       await _player.play(DeviceFileSource(path));
       playing.value = key;
       // play 之后设置才稳：部分平台上 play 会重置速率。
@@ -144,7 +181,10 @@ class VoicePlay {
         await _player.setPlaybackRate(rate.value);
       } catch (_) {}
       _player.onPlayerComplete.first.then((_) {
-        if (playing.value == key) playing.value = null;
+        if (playing.value == key) {
+          playing.value = null;
+          position.value = Duration.zero;
+        }
       });
     } catch (error) {
       playing.value = null;
@@ -155,6 +195,8 @@ class VoicePlay {
 
   Future<void> stop() async {
     playing.value = null;
+    position.value = Duration.zero;
+    scrub.value = null;
     try {
       await _player.stop();
     } catch (_) {}

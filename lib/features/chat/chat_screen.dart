@@ -298,9 +298,12 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
     final path = await _ensureLocal(message);
-    if (path == null) return;
+    if (path == null) {
+      _toast('语音还没下载好，稍等一下再点');
+      return;
+    }
     try {
-      await VoicePlay.instance.toggle(key, path);
+      await VoicePlay.instance.toggle(key, path, hintMs: message.durationMs);
     } catch (e) {
       _toast('$e');
     }
@@ -1678,7 +1681,7 @@ class _Bubble extends StatelessWidget {
       valueListenable: VoicePlay.instance.playing,
       builder: (context, playing, _) {
         final mine = playing == key;
-        return Container(
+        final tile = Container(
           constraints: const BoxConstraints(minWidth: 132),
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
           child: Row(
@@ -1732,6 +1735,25 @@ class _Bubble extends StatelessWidget {
               ),
             ],
           ),
+        );
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 播放时在气泡上方浮出进度条：可拖动定位，点停止后收起。
+            AnimatedSize(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.bottomCenter,
+              child: mine
+                  ? _VoiceScrubber(
+                      hintSeconds: seconds,
+                      onStop: () => VoicePlay.instance.stop(),
+                    )
+                  : const SizedBox(width: double.infinity),
+            ),
+            tile,
+          ],
         );
       },
     );
@@ -1894,4 +1916,98 @@ int _voiceSecondsOf(Message message) {
   final bytes = (message.fileSize ?? 0) - 44;
   if (bytes <= 0) return 0;
   return (bytes / 8000).ceil();
+}
+
+/// 播放语音时浮在气泡上方的进度条：可拖动定位，右侧停止。
+class _VoiceScrubber extends StatelessWidget {
+  final int hintSeconds;
+  final Future<void> Function() onStop;
+
+  const _VoiceScrubber({required this.hintSeconds, required this.onStop});
+
+  static String _fmt(Duration value) {
+    final seconds = value.inSeconds.clamp(0, 3599);
+    final mm = (seconds ~/ 60).toString().padLeft(2, '0');
+    final ss = (seconds % 60).toString().padLeft(2, '0');
+    return '$mm:$ss';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.tg;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.fromLTRB(10, 0, 2, 0),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: p.accent.withValues(alpha: 0.3)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.22),
+            blurRadius: 14,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: ValueListenableBuilder<Duration>(
+        valueListenable: VoicePlay.instance.total,
+        builder: (context, total, _) {
+          final hint = Duration(seconds: hintSeconds);
+          final span = total > hint ? total : hint;
+          final maxMs = span.inMilliseconds <= 0 ? 1000 : span.inMilliseconds;
+          return ValueListenableBuilder<Duration?>(
+            valueListenable: VoicePlay.instance.scrub,
+            builder: (context, scrub, _) => ValueListenableBuilder<Duration>(
+              valueListenable: VoicePlay.instance.position,
+              builder: (context, pos, _) {
+                final shown = scrub ?? pos;
+                final value = shown.inMilliseconds.clamp(0, maxMs).toDouble();
+                return Row(
+                  children: [
+                    Text(
+                      _fmt(shown),
+                      style: TextStyle(fontSize: 10, color: p.secondaryText),
+                    ),
+                    Expanded(
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: 3,
+                          thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 6),
+                          overlayShape: const RoundSliderOverlayShape(
+                              overlayRadius: 12),
+                          activeTrackColor: p.accent,
+                          inactiveTrackColor: p.accent.withValues(alpha: 0.22),
+                        ),
+                        child: Slider(
+                          min: 0,
+                          max: maxMs.toDouble(),
+                          value: value,
+                          onChanged: (next) => VoicePlay.instance
+                              .previewSeek(Duration(milliseconds: next.round())),
+                          onChangeEnd: (_) => VoicePlay.instance.commitSeek(),
+                        ),
+                      ),
+                    ),
+                    Text(
+                      _fmt(span),
+                      style: TextStyle(fontSize: 10, color: p.secondaryText),
+                    ),
+                    IconButton(
+                      tooltip: '停止播放',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 18,
+                      onPressed: onStop,
+                      icon: Icon(Icons.stop_rounded, color: p.accent),
+                    ),
+                  ],
+                );
+              },
+            ),
+          );
+        },
+      ),
+    );
+  }
 }
