@@ -645,6 +645,7 @@ class ChatStore extends ChangeNotifier {
       MessageKind.image => '[图片]',
       MessageKind.video => '[视频]',
       MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
+      MessageKind.audio => '[语音] ${message.fileName ?? ''}'.trim(),
     };
   }
 }

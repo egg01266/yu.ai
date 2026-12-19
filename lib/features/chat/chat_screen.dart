@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/media/media_bridge.dart';
 import '../../core/media/media_store.dart';
+import '../../core/media/voice.dart';
 import '../../core/net/frames.dart';
 import '../../core/net/text_control.dart';
 import '../../core/platform/messenger_notify.dart';
@@ -47,6 +48,10 @@ class _ChatScreenState extends State<ChatScreen> {
   final ScrollController _scroll = ScrollController();
 
   bool _canSend = false;
+  final VoiceRecorder _voice = VoiceRecorder();
+  bool _recording = false;
+  int _recSeconds = 0;
+  Timer? _recTimer;
   bool _selecting = false;
   final Set<String> _selected = {};
 
@@ -104,6 +109,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _recTimer?.cancel();
+    unawaited(_voice.dispose());
     final im = context.read<ImClient>();
     if (im.activeConversationId == widget.conversationId) {
       im.activeConversationId = null;
@@ -222,6 +229,82 @@ class _ChatScreenState extends State<ChatScreen> {
 
   // ---------------------------------------------------------------- 发送
 
+  Future<void> _toggleRecord() async {
+    if (_recording) {
+      await _finishRecord();
+      return;
+    }
+    try {
+      await _voice.start();
+    } catch (e) {
+      _toast('$e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _recording = true;
+      _recSeconds = 0;
+    });
+    _recTimer?.cancel();
+    _recTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) return;
+      setState(() => _recSeconds += 1);
+      if (_recSeconds >= 600) unawaited(_finishRecord());
+    });
+  }
+
+  Future<void> _cancelRecord() async {
+    _recTimer?.cancel();
+    await _voice.cancel();
+    if (!mounted) return;
+    setState(() {
+      _recording = false;
+      _recSeconds = 0;
+    });
+  }
+
+  Future<void> _finishRecord() async {
+    _recTimer?.cancel();
+    final clip = await _voice.stop();
+    if (!mounted) return;
+    setState(() {
+      _recording = false;
+      _recSeconds = 0;
+    });
+    if (clip == null) {
+      _toast('这段太短了，多说一句');
+      return;
+    }
+    try {
+      await context.read<Outbox>().sendAttachment(
+            widget.conversationId,
+            path: clip.path,
+            fileName: '语音 ${clip.seconds}s.ogg',
+            mime: 'audio/ogg',
+          );
+    } on OctProtocolException catch (e) {
+      _toast(e.message);
+    } catch (e) {
+      _toast('语音没发出去：$e');
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
+  }
+
+  Future<void> _toggleVoice(Message message) async {
+    final key = message.msgId.isEmpty ? message.id : message.msgId;
+    if (VoicePlay.instance.playing.value == key) {
+      await VoicePlay.instance.stop();
+      return;
+    }
+    final path = await _ensureLocal(message);
+    if (path == null) return;
+    try {
+      await VoicePlay.instance.toggle(key, path);
+    } catch (e) {
+      _toast('$e');
+    }
+  }
+
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty) return;
@@ -336,6 +419,10 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
     if (message.kind == MessageKind.text) return;
+    if (message.kind == MessageKind.audio) {
+      await _toggleVoice(message);
+      return;
+    }
 
     final path = await _ensureLocal(message);
     if (path == null || !mounted) return;
@@ -376,6 +463,7 @@ class _ChatScreenState extends State<ChatScreen> {
         MessageKind.image => '[图片]',
         MessageKind.video => '[视频]',
         MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
+        MessageKind.audio => '[语音] ${message.fileName ?? ''}'.trim(),
       };
 
   bool _canRecall(Message message) {
@@ -765,6 +853,7 @@ class _ChatScreenState extends State<ChatScreen> {
       MessageKind.image => '[图片]',
       MessageKind.video => '[视频]',
       MessageKind.file => '[文件] ${message.fileName ?? ''}'.trim(),
+      MessageKind.audio => '[语音] ${message.fileName ?? ''}'.trim(),
     };
   }
 
@@ -1005,6 +1094,8 @@ class _ChatScreenState extends State<ChatScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (_replyTarget != null) _replyBanner(context, _replyTarget!),
+            if (_recording) _recordingBar(context),
+            if (!_recording)
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
               child: Row(
@@ -1014,6 +1105,11 @@ class _ChatScreenState extends State<ChatScreen> {
                 onPressed: _pickAttach,
                 icon: Icon(Icons.attach_file, color: p.secondaryText),
                 tooltip: '发送图片 / 视频 / 文件',
+              ),
+              IconButton(
+                onPressed: _toggleRecord,
+                icon: Icon(Icons.mic_none, color: p.secondaryText),
+                tooltip: '录一条语音',
               ),
               Expanded(
                 child: Container(
@@ -1066,6 +1162,55 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// 输入框上方的「正在回复 xxx」条。
+  Widget _recordingBar(BuildContext context) {
+    final p = context.tg;
+    final mm = (_recSeconds ~/ 60).toString().padLeft(2, '0');
+    final ss = (_recSeconds % 60).toString().padLeft(2, '0');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+      child: Row(
+        children: [
+          IconButton(
+            onPressed: _cancelRecord,
+            icon: Icon(Icons.delete_outline, color: p.secondaryText),
+            tooltip: '取消',
+          ),
+          Expanded(
+            child: Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                color: p.searchField,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.fiber_manual_record, size: 12, color: p.danger),
+                  const SizedBox(width: 8),
+                  Text('录音中 $mm:$ss',
+                      style: TextStyle(color: p.primaryText, fontSize: 14)),
+                  const Spacer(),
+                  Text('最长 10 分钟',
+                      style: TextStyle(color: p.secondaryText, fontSize: 11)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: _finishRecord,
+            child: Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(color: p.accent, shape: BoxShape.circle),
+              child: const Icon(Icons.arrow_upward, size: 20, color: Colors.white),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _replyBanner(BuildContext context, Message target) {
     final p = context.tg;
     return Container(
@@ -1518,7 +1663,53 @@ class _Bubble extends StatelessWidget {
           label: message.fileName ?? '文件',
           subtitle: _sizeLabel(message.fileSize ?? 0),
         );
+
+      case MessageKind.audio:
+        return _voiceTile(context, fg);
     }
+  }
+
+  Widget _voiceTile(BuildContext context, Color fg) {
+    final p = context.tg;
+    final key = message.msgId.isEmpty ? message.id : message.msgId;
+    final seconds = _voiceSecondsOf(message);
+    return ValueListenableBuilder<String?>(
+      valueListenable: VoicePlay.instance.playing,
+      builder: (context, playing, _) {
+        final mine = playing == key;
+        return Container(
+          constraints: const BoxConstraints(minWidth: 132),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                mine ? Icons.stop_circle_rounded : Icons.play_circle_fill_rounded,
+                size: 30,
+                color: p.accent,
+              ),
+              const SizedBox(width: 8),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '语音 $seconds″',
+                    style: TextStyle(
+                        color: fg, fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    mine ? '正在播放' : '点击播放',
+                    style: TextStyle(color: p.secondaryText, fontSize: 11),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   Widget _mediaTile(
@@ -1663,4 +1854,15 @@ class _ChatEmpty extends StatelessWidget {
       ),
     );
   }
+}
+
+int _voiceSecondsOf(Message message) {
+  final name = message.fileName ?? '';
+  final match = RegExp(r'(\d+)\s*s', caseSensitive: false).firstMatch(name);
+  final parsed = int.tryParse(match?.group(1) ?? '');
+  if (parsed != null && parsed > 0) return parsed;
+  // 64 kbps OGG ≈ 8 KB/秒。
+  final bytes = (message.fileSize ?? 0) - 44;
+  if (bytes <= 0) return 0;
+  return (bytes / 8000).ceil();
 }

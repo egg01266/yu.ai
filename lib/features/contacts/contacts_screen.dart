@@ -10,7 +10,7 @@ import '../../state/chat_store.dart';
 import '../../state/im_client.dart';
 import '../chat/chat_screen.dart';
 
-/// 通讯录：好友请求、好友、群聊、陌生人。
+/// 通讯录：好友请求、好友、群聊。聊天要求先加好友，没有陌生人通道。
 class ContactsScreen extends StatelessWidget {
   const ContactsScreen({super.key});
 
@@ -21,7 +21,6 @@ class ContactsScreen extends StatelessWidget {
     final im = context.watch<ImClient>();
 
     final friends = store.friends;
-    final strangers = store.contacts.where((c) => !c.isFriend).toList();
     final groups = store.groups;
     final requests = im.friendRequests;
 
@@ -87,7 +86,7 @@ class ContactsScreen extends StatelessWidget {
           ],
           _SectionHeader(title: '好友（${friends.length}）'),
           if (friends.isEmpty)
-            _Hint(text: im.isGuest ? '游客不能加好友' : '还没有好友，点右上角加一个'),
+            _Hint(text: '还没有好友，点右上角按账号或 UID 搜一个'),
           for (final contact in friends)
             _ContactRow(contact: contact, onTap: () => _openDm(context, contact)),
           _SectionHeader(title: '群聊（${groups.length}）'),
@@ -114,14 +113,6 @@ class ContactsScreen extends StatelessWidget {
                 );
               },
             ),
-          if (strangers.isNotEmpty) ...[
-            _SectionHeader(title: '陌生人'),
-            for (final contact in strangers)
-              _ContactRow(
-                contact: contact,
-                onTap: () => _openDm(context, contact),
-              ),
-          ],
           const SizedBox(height: 24),
         ],
       ),
@@ -145,48 +136,15 @@ class ContactsScreen extends StatelessWidget {
   }
 
   Future<void> _addFriend(BuildContext context) async {
-    final controller = TextEditingController();
-    final uid = await showDialog<String>(
+    await showModalBottomSheet<void>(
       context: context,
-      builder: (dialogContext) {
-        final p = dialogContext.tg;
-        return AlertDialog(
-          backgroundColor: p.surface,
-          title: Text('加好友', style: TextStyle(color: p.primaryText)),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            style: TextStyle(color: p.primaryText),
-            decoration: const InputDecoration(
-              labelText: '对方 uid',
-              hintText: '例如 7K3M9QX2AB',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: Text('取消', style: TextStyle(color: p.secondaryText)),
-            ),
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(dialogContext).pop(controller.text.trim()),
-              child: Text('发送请求', style: TextStyle(color: p.accent)),
-            ),
-          ],
-        );
-      },
+      isScrollControlled: true,
+      backgroundColor: context.tg.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (_) => const _AddFriendSheet(),
     );
-    controller.dispose();
-    if (uid == null || uid.isEmpty) return;
-    if (!context.mounted) return;
-    final client = context.read<ImClient>();
-    try {
-      await client.addFriend(uid);
-      if (!context.mounted) return;
-      _toast(context, '好友请求已发送');
-    } on OctProtocolException catch (e) {
-      if (context.mounted) _toast(context, e.message);
-    }
   }
 
   Future<void> _groupActions(BuildContext context) async {
@@ -401,6 +359,178 @@ class _Hint extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
       child: Text(text, style: TextStyle(color: p.secondaryText, fontSize: 13)),
+    );
+  }
+}
+
+/// 加好友面板：按账号或 UID 精确搜索，搜到就能直接发请求。
+class _AddFriendSheet extends StatefulWidget {
+  const _AddFriendSheet();
+
+  @override
+  State<_AddFriendSheet> createState() => _AddFriendSheetState();
+}
+
+class _AddFriendSheetState extends State<_AddFriendSheet> {
+  final TextEditingController _query = TextEditingController();
+  final Set<String> _sent = <String>{};
+  List<Map<String, dynamic>> _results = const [];
+  bool _busy = false;
+  String? _hint;
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _search() async {
+    final q = _query.text.trim();
+    if (q.isEmpty) {
+      setState(() {
+        _results = const [];
+        _hint = '填账号或 UID 再搜';
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _hint = null;
+    });
+    try {
+      final found = await context.read<ImClient>().searchAccounts(q);
+      if (!mounted) return;
+      setState(() {
+        _results = found;
+        _hint = found.isEmpty ? '没找到这个人，检查一下账号或 UID' : null;
+      });
+    } on OctProtocolException catch (e) {
+      if (!mounted) return;
+      setState(() => _hint = e.message);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _hint = '搜索失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _add(Map<String, dynamic> user) async {
+    final uid = (user['uid'] as String?) ?? '';
+    if (uid.isEmpty) return;
+    setState(() => _busy = true);
+    try {
+      await context.read<ImClient>().addFriend(uid);
+      if (!mounted) return;
+      setState(() => _sent.add(uid));
+      _toast(context, '好友请求已发送');
+    } on OctProtocolException catch (e) {
+      if (mounted) _toast(context, e.message);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  static void _toast(BuildContext context, String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.tg;
+    final store = context.watch<ChatStore>();
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const SizedBox(height: 14),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Text(
+                  '加好友',
+                  style: TextStyle(
+                    color: p.primaryText,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                child: Text(
+                  '聊天要求先加好友。用对方的账号或 UID 精确搜索，对方同意后就能聊。',
+                  style: TextStyle(color: p.secondaryText, fontSize: 12, height: 1.5),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _query,
+                        autofocus: true,
+                        textInputAction: TextInputAction.search,
+                        onSubmitted: (_) => _search(),
+                        style: TextStyle(color: p.primaryText),
+                        decoration: const InputDecoration(
+                          labelText: '账号或 UID',
+                          hintText: '例如 test01 或 TAKSZ6PQLU',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: _busy ? null : _search,
+                      child: Text(_busy ? '…' : '搜索'),
+                    ),
+                  ],
+                ),
+              ),
+              if (_hint != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+                  child: Text(_hint!,
+                      style: TextStyle(color: p.secondaryText, fontSize: 12)),
+                ),
+              for (final user in _results)
+                Builder(builder: (context) {
+                  final uid = (user['uid'] as String?) ?? '';
+                  final name = (user['name'] as String?) ?? uid;
+                  final username = (user['username'] as String?) ?? '';
+                  final isFriend = store.contactOf(uid)?.isFriend ?? false;
+                  return ListTile(
+                    leading: TgAvatar(name: name, size: 40),
+                    title: Text(name,
+                        style: TextStyle(color: p.primaryText, fontSize: 15)),
+                    subtitle: Text(
+                      username.isEmpty ? uid : '$username · $uid',
+                      style: TextStyle(color: p.secondaryText, fontSize: 12),
+                    ),
+                    trailing: isFriend
+                        ? Text('已是好友',
+                            style: TextStyle(color: p.secondaryText, fontSize: 12))
+                        : _sent.contains(uid)
+                            ? Text('已申请',
+                                style:
+                                    TextStyle(color: p.secondaryText, fontSize: 12))
+                            : TextButton(
+                                onPressed: _busy ? null : () => _add(user),
+                                child: Text('加好友',
+                                    style: TextStyle(color: p.accent)),
+                              ),
+                  );
+                }),
+              const SizedBox(height: 16),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -1,5 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 语音消息：录 OGG(Opus)。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 老系统（Android 9 及以下）保存附件到公共下载目录要用；10+ 走 MediaStore 不需要。 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

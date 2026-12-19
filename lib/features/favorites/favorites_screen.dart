@@ -85,6 +85,7 @@ class FavoritesScreen extends StatelessWidget {
                         MessageKind.image => Icons.image_outlined,
                         MessageKind.video => Icons.play_circle_outline,
                         MessageKind.file => Icons.insert_drive_file_outlined,
+                        MessageKind.audio => Icons.mic_none,
                       },
                       size: 20,
                       color: p.accent,

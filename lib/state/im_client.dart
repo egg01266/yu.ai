@@ -20,6 +20,9 @@ import 'chat_store.dart';
 /// 连接状态。
 enum ImStatus { offline, connecting, authenticating, online }
 
+/// 与服务端 `-min-build` 对齐；不兼容升级时两个客户端一起加。
+const int kClientBuild = 3;
+
 /// OctChat 协议客户端：鉴权、在线名单、私聊 / 群聊、好友、离线水位与文件。
 class ImClient extends ChangeNotifier {
   ImClient({
@@ -237,6 +240,7 @@ class ImClient extends ChangeNotifier {
       guest: false,
       hello: {
         't': 'hello',
+        'client_build': kClientBuild,
         'v': 2,
         'auth_action': register ? 'register' : 'login',
         'username': username,
@@ -262,6 +266,7 @@ class ImClient extends ChangeNotifier {
       guest: true,
       hello: {
         't': 'hello',
+        'client_build': kClientBuild,
         'v': 2,
         'auth_action': 'guest',
         'app_id': appId,
@@ -284,6 +289,7 @@ class ImClient extends ChangeNotifier {
         guest: account.username.isEmpty,
         hello: {
           't': 'hello',
+          'client_build': kClientBuild,
           'v': 2,
           'auth_action': 'session',
           'session': account.sessionToken,
@@ -1131,6 +1137,21 @@ class ImClient extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------- 好友
+
+  /// 按账号或 UID 精确找人：服务端不再广播全站在线名单，只能搜。
+  Future<List<Map<String, dynamic>>> searchAccounts(String query) async {
+    final client = _requireClient();
+    final frame =
+        await client.request({'t': 'friend.search', 'q': query.trim()});
+    final raw = frame['users'];
+    final found = <Map<String, dynamic>>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) found.add(Map<String, dynamic>.from(item));
+      }
+    }
+    return found;
+  }
 
   Future<void> addFriend(String uid) async {
     final client = _requireClient();

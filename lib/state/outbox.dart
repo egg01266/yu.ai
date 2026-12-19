@@ -262,7 +262,11 @@ class Outbox extends ChangeNotifier {
     final lower = mime.toLowerCase();
     final kind = lower.startsWith('image/')
         ? MessageKind.image
-        : (lower.startsWith('video/') ? MessageKind.video : MessageKind.file);
+        : lower.startsWith('video/')
+            ? MessageKind.video
+            : (lower.contains('ogg') || lower.startsWith('audio/'))
+                ? MessageKind.audio
+                : MessageKind.file;
 
     final msgId = OctFrames.newMsgId();
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -286,6 +290,7 @@ class Outbox extends ChangeNotifier {
         MessageKind.image => '[图片]',
         MessageKind.video => '[视频]',
         MessageKind.file => '[文件] $fileName',
+        MessageKind.audio => '[语音]',
         MessageKind.text => '',
       },
     );

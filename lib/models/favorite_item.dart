@@ -44,6 +44,8 @@ class FavoriteItem {
         MessageKind.image => text.isEmpty ? '[图片]' : text,
         MessageKind.video => text.isEmpty ? '[视频]' : text,
         MessageKind.file => text.isEmpty ? '[文件] ${fileName ?? ''}'.trim() : text,
+        MessageKind.audio =>
+          text.isEmpty ? '[语音] ${fileName ?? ''}'.trim() : text,
       };
 
   bool get hasAttachment => kind != MessageKind.text;

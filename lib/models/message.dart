@@ -1,5 +1,5 @@
 /// 消息类型。
-enum MessageKind { text, image, video, file }
+enum MessageKind { text, image, video, file, audio }
 
 /// 发送状态。
 enum DeliveryState {
