@@ -192,9 +192,15 @@ class Message {
     final name = ((m['fileName'] as String?) ?? '').toLowerCase();
     final mime = ((m['mime'] as String?) ?? '').toLowerCase();
     if (name.endsWith('.ogg') ||
+        name.endsWith('.oga') ||
         name.endsWith('.wav') ||
+        name.endsWith('.m4a') ||
+        name.endsWith('.mp4') ||
+        name.endsWith('.aac') ||
         mime.startsWith('audio/') ||
-        mime.contains('ogg')) {
+        mime.contains('ogg') ||
+        mime.contains('m4a') ||
+        mime.contains('mp4')) {
       return MessageKind.audio;
     }
     return stored;

@@ -967,8 +967,14 @@ class ImClient extends ChangeNotifier {
     final nameLower = name.toLowerCase();
     final isAudio = lower.startsWith('audio/') ||
         lower.contains('ogg') ||
+        lower.contains('m4a') ||
+        lower.contains('mp4') ||
         nameLower.endsWith('.ogg') ||
-        nameLower.endsWith('.wav');
+        nameLower.endsWith('.oga') ||
+        nameLower.endsWith('.wav') ||
+        nameLower.endsWith('.m4a') ||
+        nameLower.endsWith('.mp4') ||
+        nameLower.endsWith('.aac');
     final kind = isImage
         ? MessageKind.image
         : isVideo

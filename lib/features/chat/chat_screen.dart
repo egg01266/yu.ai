@@ -1684,6 +1684,7 @@ class _Bubble extends StatelessWidget {
         final tile = Container(
           constraints: const BoxConstraints(minWidth: 132),
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+          color: Colors.transparent,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [

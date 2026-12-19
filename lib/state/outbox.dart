@@ -272,7 +272,10 @@ class Outbox extends ChangeNotifier {
         ? MessageKind.image
         : lower.startsWith('video/')
             ? MessageKind.video
-            : (lower.contains('ogg') || lower.startsWith('audio/'))
+            : (lower.contains('ogg') ||
+                    lower.contains('m4a') ||
+                    lower.contains('mp4') ||
+                    lower.startsWith('audio/'))
                 ? MessageKind.audio
                 : MessageKind.file;
 
