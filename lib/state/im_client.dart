@@ -8,6 +8,7 @@ import '../core/net/file_transfer.dart';
 import '../core/net/oct_client.dart';
 import '../core/net/text_control.dart';
 import '../core/platform/keep_alive.dart';
+import '../core/platform/messenger_notify.dart';
 import '../core/storage/app_database.dart';
 import '../models/chat_group.dart';
 import '../models/conversation.dart';
@@ -562,7 +563,42 @@ class ImClient extends ChangeNotifier {
         unawaited(sendRead(conversationId: conversation.id, uptoSeq: upto));
       }
     }
+    if (added) {
+      _notifyIncoming(
+        conversation,
+        senderName: (frame['name'] as String?)?.trim() ?? '',
+        text: body,
+      );
+    }
     _trackOfflineId(frame);
+  }
+
+  /// 来一条新消息：不在这个会话里、且 App 不在前台时发本地通知。
+  /// 只带昵称和摘要，附件给个占位。
+  void _notifyIncoming(
+    Conversation conversation, {
+    String senderName = '',
+    required String text,
+  }) {
+    if (conversation.id == activeConversationId) return;
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      return;
+    }
+
+    final title = conversation.isGroup
+        ? store.titleOf(conversation)
+        : (senderName.isNotEmpty ? senderName : store.titleOf(conversation));
+    var body = text.trim().replaceAll('\n', ' ');
+    if (body.isEmpty) body = '[消息]';
+    if (body.length > 80) body = '${body.substring(0, 80)}…';
+    if (conversation.isGroup && senderName.isNotEmpty) {
+      body = '$senderName：$body';
+    }
+    unawaited(MessengerNotify.showMessage(
+      conversationId: conversation.id,
+      title: title,
+      body: body,
+    ));
   }
 
   /// 原生引用字段（0.26.5）；三个字段都空时返回 null。
@@ -663,6 +699,13 @@ class ImClient extends ChangeNotifier {
         unawaited(sendRead(conversationId: conversation.id, uptoSeq: upto));
       }
     }
+    if (added) {
+      _notifyIncoming(
+        conversation,
+        senderName: name,
+        text: body,
+      );
+    }
     _trackOfflineId(frame);
   }
 
@@ -718,6 +761,13 @@ class ImClient extends ChangeNotifier {
           : (isVideo ? '[视频]' : '[文件] $name'),
       unread: activeConversationId != conversation.id,
     );
+    if (owner != account.uid && activeConversationId != conversation.id) {
+      _notifyIncoming(
+        conversation,
+        senderName: '',
+        text: isImage ? '[图片]' : (isVideo ? '[视频]' : '[文件] $name'),
+      );
+    }
   }
 
   /// 离线补发帧带 `offline_id`，处理完统一 ack 一次。
@@ -1029,6 +1079,7 @@ class ImClient extends ChangeNotifier {
     status = ImStatus.offline;
     store.selfUid = '';
     await AppKeepAlive.stop();
+    await MessengerNotify.clearAll();
     notifyListeners();
   }
 

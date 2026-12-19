@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/net/oct_client.dart';
 import '../../core/platform/keep_alive.dart';
+import '../../core/platform/messenger_notify.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../state/im_client.dart';
 
@@ -27,6 +28,11 @@ class _LoginScreenState extends State<LoginScreen> {
   final _username = TextEditingController();
   final _password = TextEditingController();
 
+  /// 传输层：裸 TLS 行帧（默认）或 WebSocket over TLS。
+  /// WSS 走 443/反代穿透更顺，协议帧一模一样。
+  bool _wss = false;
+  static const _wssKey = 'transport.wss';
+
   LoginMode _mode = LoginMode.login;
   bool _busy = false;
   String? _error;
@@ -35,6 +41,13 @@ class _LoginScreenState extends State<LoginScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _maybeShowBatteryTip());
+    _loadTransport();
+  }
+
+  Future<void> _loadTransport() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() => _wss = prefs.getBool(_wssKey) ?? false);
   }
 
   /// 首次启动在登录页提示一次：去系统设置里关掉电池优化，否则后台会被杀。
@@ -79,12 +92,20 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Future<void> _submit() async {
     if (_busy) return;
-    final host = _host.text.trim();
+    var host = _host.text.trim();
+    // 直接手输 wss:// 也算选了 WebSocket，省得再点一次开关。
+    var useWss = _wss;
+    final lowerHost = host.toLowerCase();
+    if (lowerHost.startsWith('wss://') || lowerHost.startsWith('https://')) {
+      useWss = true;
+      host = host.substring(host.indexOf('://') + 3);
+    }
     final port = int.tryParse(_port.text.trim()) ?? 0;
     if (host.isEmpty || port <= 0 || port > 65535) {
       setState(() => _error = '服务器地址或端口不对');
       return;
     }
+    final String endpoint = useWss ? 'wss://$host' : host;
     final username = _username.text.trim();
     final password = _password.text;
     if (username.isEmpty || password.isEmpty) {
@@ -98,9 +119,11 @@ class _LoginScreenState extends State<LoginScreen> {
     });
 
     final im = context.read<ImClient>();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_wssKey, useWss);
     try {
       await im.loginWithPassword(
-        host: host,
+        host: endpoint,
         port: port,
         username: username,
         password: password,
@@ -109,6 +132,8 @@ class _LoginScreenState extends State<LoginScreen> {
       );
       // 登录成功就把常驻通知挂上，切后台不掉线。
       await AppKeepAlive.start();
+      // Android 13+ 的通知权限：拿到才能在后台提醒新消息。
+      await MessengerNotify.ensurePermission();
     } on OctProtocolException catch (e) {
       setState(() => _error = e.message);
     } catch (e) {
@@ -201,6 +226,35 @@ class _LoginScreenState extends State<LoginScreen> {
               label: '服务器地址',
               hint: '例如 192.168.1.10',
             ),
+            Row(
+              children: [
+                Text(
+                  '传输',
+                  style: TextStyle(color: p.secondaryText, fontSize: 13),
+                ),
+                const SizedBox(width: 10),
+                _TransportChip(
+                  label: 'TLS TCP',
+                  selected: !_wss,
+                  onTap: () {
+                    setState(() => _wss = false);
+                    SharedPreferences.getInstance()
+                        .then((p) => p.setBool(_wssKey, false));
+                  },
+                ),
+                const SizedBox(width: 8),
+                _TransportChip(
+                  label: 'WebSocket (WSS)',
+                  selected: _wss,
+                  onTap: () {
+                    setState(() => _wss = true);
+                    SharedPreferences.getInstance()
+                        .then((p) => p.setBool(_wssKey, true));
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
             _Field(
               controller: _port,
               label: '端口',
@@ -267,6 +321,45 @@ class _LoginScreenState extends State<LoginScreen> {
               style: TextStyle(color: p.secondaryText, fontSize: 12),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TransportChip extends StatelessWidget {
+  const _TransportChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.tg;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? p.accentSoft : p.searchField,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected ? p.accent : Colors.transparent,
+            width: 1,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? p.accent : p.secondaryText,
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
         ),
       ),
     );

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'frames.dart';
 import 'cert_pin.dart';
+import 'ws_channel.dart';
 
 // 协议常量与异常统一从这一层导出，调用方只 import 本文件即可。
 export 'frames.dart' show OctLimits, OctProtocolException, OctFrames, normalizeGroupId;
@@ -26,13 +27,23 @@ class OctClient {
   final Future<bool> Function(String fingerprint)? onTrustCertificate;
 
   OctClient({
-    required this.host,
+    required String host,
     required this.port,
     this.inviteToken = '',
     this.onTrustCertificate,
-  });
+  })  : host = _parseEndpoint(host).$1,
+        _useWs = _parseEndpoint(host).$2,
+        _wsPath = _parseEndpoint(host).$3;
+
+  static (String, bool, String) _parseEndpoint(String raw) =>
+      WsChannel.parseEndpoint(raw);
+
+  /// 地址里带 `wss://` 就说明要走 WebSocket 传输，否则用原来的裸 TLS 行帧。
+  final bool _useWs;
+  final String _wsPath;
 
   SecureSocket? _socket;
+  WsChannel? _ws;
   StreamSubscription<String>? _sub;
   Timer? _idleTimer;
 
@@ -114,8 +125,30 @@ class OctClient {
     _state = OctConnState.hello;
     _restartIdleTimer();
 
-    _sub = socket
-        .cast<List<int>>()
+    Stream<List<int>> incoming;
+    if (_useWs) {
+      // WSS：在已经校验过证书的 TLS 连接上做 WebSocket 握手，
+      // 之后读到的是解好的行帧正文，和裸 TLS 完全一样。
+      final ws = WsChannel(
+        socket: socket,
+        host: host,
+        port: port,
+        path: _wsPath,
+      );
+      _ws = ws;
+      try {
+        await ws.start();
+      } on Object catch (e) {
+        await _hardClose();
+        _state = OctConnState.closed;
+        throw OctProtocolException('WebSocket 握手失败：${_brief(e)}');
+      }
+      incoming = ws.bytes;
+    } else {
+      incoming = socket.cast<List<int>>();
+    }
+
+    _sub = incoming
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .listen(
@@ -138,7 +171,12 @@ class OctClient {
     final clean = Map<String, dynamic>.from(frame)
       ..removeWhere((_, value) => value == null);
     try {
-      socket.add(OctFrames.encode(clean));
+      final ws = _ws;
+      if (ws != null) {
+        ws.sendText(utf8.decode(OctFrames.encode(clean)));
+      } else {
+        socket.add(OctFrames.encode(clean));
+      }
     } on SocketException catch (e) {
       // 对端已经没了：把连接标记为断开，让上层去重连，不向上抛原始异常。
       _shutdown('网络错误：${_brief(e)}');
@@ -228,6 +266,9 @@ class OctClient {
     final sub = _sub;
     _sub = null;
     if (sub != null) unawaited(sub.cancel());
+    final ws = _ws;
+    _ws = null;
+    if (ws != null) unawaited(ws.close());
     _socket?.destroy();
     _socket = null;
     final error = OctProtocolException(reason);
@@ -259,6 +300,13 @@ class OctClient {
       } catch (_) {
         // 已经断开的流取消时报错无所谓。
       }
+    }
+    final ws = _ws;
+    _ws = null;
+    if (ws != null) {
+      try {
+        await ws.close();
+      } catch (_) {}
     }
     _socket?.destroy();
     _socket = null;

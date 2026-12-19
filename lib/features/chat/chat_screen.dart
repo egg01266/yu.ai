@@ -8,6 +8,7 @@ import '../../core/media/media_bridge.dart';
 import '../../core/media/media_store.dart';
 import '../../core/net/frames.dart';
 import '../../core/net/text_control.dart';
+import '../../core/platform/messenger_notify.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
 import '../../models/contact.dart';
@@ -60,6 +61,8 @@ class _ChatScreenState extends State<ChatScreen> {
     _input.addListener(_onInputChanged);
     final im = context.read<ImClient>();
     im.activeConversationId = widget.conversationId;
+    // 已经打开这个会话了，通知栏里属于它的那条没必要再挂着。
+    unawaited(MessengerNotify.clearConversation(widget.conversationId));
     _reportRead();
     // 停在这个会话里时，来了新消息要顺手把已读位置继续往前推。
     context.read<ChatStore>().addListener(_onStoreChanged);

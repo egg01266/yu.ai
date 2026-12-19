@@ -5,8 +5,10 @@ import 'package:flutter/services.dart';
 
 import 'app.dart';
 import 'core/net/oct_client.dart';
+import 'core/platform/keep_alive.dart';
 import 'core/storage/app_database.dart';
 import 'core/ui/crash_guard.dart';
+import 'core/ui/notification_router.dart';
 import 'features/login/cert_trust.dart';
 import 'state/chat_store.dart';
 import 'state/favorites_store.dart';
@@ -72,6 +74,17 @@ Future<void> _boot() async {
   };
 
   im.attachLifecycle();
+  NotificationRouter.install(im);
+
+  // 常驻通知的副标题跟着连接状态走。
+  im.addListener(() {
+    unawaited(AppKeepAlive.setStatus(switch (im.status) {
+      ImStatus.online => '已连接，新消息会及时提醒你',
+      ImStatus.connecting => '正在连接服务器…',
+      ImStatus.authenticating => '正在登录…',
+      ImStatus.offline => '已断开，正在等待重连',
+    }));
+  });
 
   runApp(ImApp(
     settings: settings,

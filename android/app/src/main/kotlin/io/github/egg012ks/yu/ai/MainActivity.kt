@@ -19,9 +19,42 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private val channelName = "yu.ai/channel"
 
+    private var channel: MethodChannel? = null
+    private var pendingConvId: String? = null
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        // 冷启动：从通知点进来时把会话 id 先存下，等 Flutter 侧来取。
+        pendingConvId = MessageNotifier.convIdOf(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val convId = MessageNotifier.convIdOf(intent)
+        if (convId.isNotEmpty()) {
+            MessageNotifier.clearConversation(applicationContext, convId)
+            deliverConversation(convId)
+        }
+    }
+
+    /// 把「要看哪个会话」交给 Flutter；通道还没建好就先记着。
+    private fun deliverConversation(convId: String) {
+        val ch = channel
+        if (ch == null) {
+            pendingConvId = convId
+            return
+        }
+        Handler(Looper.getMainLooper()).post {
+            ch.invokeMethod("openConversation", mapOf("conv_id" to convId))
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        val methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        channel = methodChannel
+        methodChannel
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "openUrl" -> {
@@ -89,6 +122,55 @@ class MainActivity : FlutterActivity() {
                     "keepAliveStop" -> {
                         KeepAliveService.stop(applicationContext)
                         result.success(true)
+                    }
+                    "keepAliveStatus" -> {
+                        KeepAliveService.setStatus(
+                            applicationContext,
+                            call.argument<String>("text").orEmpty(),
+                        )
+                        result.success(true)
+                    }
+                    // 通知权限（Android 13+ 需要运行时申请）。
+                    "notificationPermission" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = checkSelfPermission(
+                                android.Manifest.permission.POST_NOTIFICATIONS
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                requestPermissions(
+                                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                                    9001,
+                                )
+                            }
+                            result.success(granted)
+                        } else {
+                            result.success(true)
+                        }
+                    }
+                    // 新消息通知：同一会话重复调用会顶替旧通知并累计条数。
+                    "messageNotify" -> {
+                        val convId = call.argument<String>("conv_id").orEmpty()
+                        val title = call.argument<String>("title").orEmpty()
+                        val body = call.argument<String>("body").orEmpty()
+                        MessageNotifier.show(applicationContext, convId, title, body)
+                        result.success(true)
+                    }
+                    "clearConversationNotify" -> {
+                        MessageNotifier.clearConversation(
+                            applicationContext,
+                            call.argument<String>("conv_id").orEmpty(),
+                        )
+                        result.success(true)
+                    }
+                    "clearAllNotify" -> {
+                        MessageNotifier.clearAll(applicationContext)
+                        result.success(true)
+                    }
+                    // 冷启动时从通知进来：Flutter 侧取一次待打开的会话。
+                    "takePendingConversation" -> {
+                        val conv = pendingConvId.orEmpty()
+                        pendingConvId = null
+                        result.success(conv)
                     }
                     else -> result.notImplemented()
                 }

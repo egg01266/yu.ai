@@ -31,4 +31,15 @@ class AppKeepAlive {
       debugPrint('[keepalive] 关闭常驻通知失败：$e');
     }
   }
+
+  /// 常驻通知的副标题跟着连接状态走；没在跑就只在原生侧记一下。
+  static String _lastStatus = '';
+
+  static Future<void> setStatus(String text) async {
+    if (!Platform.isAndroid || text == _lastStatus) return;
+    _lastStatus = text;
+    try {
+      await _channel.invokeMethod('keepAliveStatus', {'text': text});
+    } catch (_) {}
+  }
 }
