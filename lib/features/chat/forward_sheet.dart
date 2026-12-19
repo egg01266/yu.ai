@@ -87,6 +87,7 @@ Future<ForwardResult?> showForwardSheet(
                                   name: title,
                                   size: 44,
                                   colorSeed: title.hashCode.abs() % 997,
+                                  uid: conversation.peerUid,
                                 ),
                                 title: Text(
                                   title,

@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
@@ -47,6 +49,97 @@ class ImClient extends ChangeNotifier {
 
   /// 待我处理的好友请求：uid → 昵称。
   final Map<String, String> friendRequests = {};
+
+  /// 服务端只推头像版本号（内容哈希前缀），图按需拉一次后缓存在这里。
+  final Map<String, String> avatarVersions = {};
+  final Map<String, Uint8List> avatarBytes = {};
+  final Set<String> _avatarAsked = {};
+
+  /// 某人的头像；没设过或还没拉到返回 null，界面退回字母头像。
+  Uint8List? avatarFor(String uid) {
+    final key = uid.trim();
+    if (key.isEmpty) return null;
+    return avatarBytes[key];
+  }
+
+  /// 换头像：压好的 PNG 传服务端，成功后本地立即生效。
+  Future<String> setAvatar(Uint8List png, {String mime = 'image/png'}) async {
+    final client = _client;
+    if (client == null || !online) throw OctProtocolException('还没连上服务器');
+    final b64 = base64Encode(png);
+    if (b64.length > 400 * 1024) {
+      throw OctProtocolException('头像太大了，换一张小一点的图');
+    }
+    final resp = await client.request({
+      't': 'avatar.set',
+      'mime': mime,
+      'bin': b64,
+    });
+    final version = (resp['avatar'] as String?)?.trim() ?? '';
+    final me = account.uid;
+    if (me.isNotEmpty) {
+      avatarBytes[me] = png;
+      avatarVersions[me] = version;
+      await _saveAvatars();
+      notifyListeners();
+    }
+    return version;
+  }
+
+  /// 按版本号拉整张头像；同版本不重复请求，失败可下次再试。
+  void _requestAvatar(String uid, String version) {
+    final key = uid.trim();
+    if (key.isEmpty) return;
+    if (avatarBytes.containsKey(key) &&
+        (avatarVersions[key] ?? '') == version) {
+      return;
+    }
+    final client = _client;
+    if (client == null || !online) return;
+    final tag = '$key@$version';
+    if (!_avatarAsked.add(tag)) return;
+    try {
+      client.send({'t': 'avatar.get', 'uid': key});
+    } catch (_) {
+      _avatarAsked.remove(tag);
+    }
+  }
+
+  Future<void> _saveAvatars() async {
+    try {
+      final box = AppDatabase.instance.meta;
+      final payload = <String, String>{};
+      avatarBytes.forEach((uid, data) {
+        payload[uid] = base64Encode(data);
+      });
+      await box.put('avatars', payload);
+      await box.put('avatar_versions', Map<String, String>.from(avatarVersions));
+    } catch (_) {
+      // 落盘失败只影响下次启动快显，不影响当前会话。
+    }
+  }
+
+  Future<void> _loadAvatars() async {
+    try {
+      final box = AppDatabase.instance.meta;
+      final raw = box.get('avatars');
+      if (raw is Map) {
+        raw.forEach((k, v) {
+          if (k is String && v is String && v.isNotEmpty) {
+            try {
+              avatarBytes[k] = base64Decode(v);
+            } catch (_) {}
+          }
+        });
+      }
+      final vers = box.get('avatar_versions');
+      if (vers is Map) {
+        vers.forEach((k, v) {
+          if (k is String && v is String) avatarVersions[k] = v;
+        });
+      }
+    } catch (_) {}
+  }
 
   bool _guest = false;
   final List<int> _offlineIds = [];
@@ -306,8 +399,27 @@ class ImClient extends ChangeNotifier {
       ..username = (welcome['username'] as String?) ?? ''
       ..sessionToken = (welcome['session_token'] as String?) ?? account.sessionToken;
     store.selfUid = account.uid;
+    // 老版本把「自己改昵称」的广播当成了新会话，库里可能留着和自己的私聊。
+    if (account.uid.isNotEmpty) {
+      final selfChat = Conversation.dmId(account.uid);
+      if (store.conversationOf(selfChat) != null) {
+        store.deleteConversation(selfChat);
+      }
+    }
     if (guest) account.username = '';
     account.save();
+
+    // 头像：先读本地缓存，再看服务端给的版本号决定要不要拉新图。
+    // 换号时内存里是上一个人的头像，先清干净再读自己的那一份。
+    avatarBytes.clear();
+    avatarVersions.clear();
+    _avatarAsked.clear();
+    await _loadAvatars();
+    final selfAvatar = (self['avatar'] as String?)?.trim() ?? '';
+    if (account.uid.isNotEmpty && selfAvatar.isNotEmpty) {
+      avatarVersions[account.uid] = selfAvatar;
+      _requestAvatar(account.uid, selfAvatar);
+    }
 
     final friends = <String>[];
     final rawFriends = welcome['friends'];
@@ -393,7 +505,10 @@ class ImClient extends ChangeNotifier {
     switch (t) {
       case 'presence':
         final users = frame['users'];
-        if (users is List) store.applyPresence(users);
+        if (users is List) {
+          store.applyPresence(users);
+          _pullAvatars(users);
+        }
         break;
 
       case 'dm':
@@ -412,10 +527,49 @@ class ImClient extends ChangeNotifier {
         _onReadReceipt(frame);
         break;
 
+      case 'friend.avatar':
+        // 别人换了头像：只拿到版本号，图自己按需拉。
+        final who = (frame['from'] as String?)?.trim() ?? '';
+        final version = (frame['avatar'] as String?)?.trim() ?? '';
+        if (who.isEmpty || who == account.uid) break;
+        avatarVersions[who] = version;
+        if (version.isEmpty) {
+          avatarBytes.remove(who);
+          unawaited(_saveAvatars());
+          notifyListeners();
+        } else {
+          _requestAvatar(who, version);
+          notifyListeners();
+        }
+        break;
+
+      case 'avatar':
+        // avatar.set / avatar.get 的回应：拿到整张图就落下来。
+        final who = (frame['from'] as String?)?.trim() ?? '';
+        final target = who.isEmpty ? account.uid : who;
+        final version = (frame['avatar'] as String?)?.trim() ?? '';
+        final bin = (frame['bin'] as String?) ?? '';
+        if (target.isEmpty) break;
+        if (version.isNotEmpty) avatarVersions[target] = version;
+        if (bin.isEmpty) {
+          avatarBytes.remove(target);
+        } else {
+          try {
+            avatarBytes[target] = base64Decode(bin);
+          } catch (_) {
+            break;
+          }
+        }
+        unawaited(_saveAvatars());
+        notifyListeners();
+        break;
+
       case 'friend.name':
         // 别人改了昵称：把我的通讯录和消息里的旧名字刷新掉。
         final who = (frame['from'] as String?)?.trim() ?? '';
         final next = (frame['name'] as String?)?.trim() ?? '';
+        // 自己改昵称时服务端也会广播回来，别把它当成「新朋友」建会话。
+        if (who.isEmpty || who == account.uid) break;
         if (who.isNotEmpty && next.isNotEmpty) {
           store.ensureContact(who, name: next);
           notifyListeners();
@@ -504,9 +658,28 @@ class ImClient extends ChangeNotifier {
     }
   }
 
+  /// presence 里带的是头像版本号：谁变了就顺手拉一张。
+  void _pullAvatars(List<dynamic> users) {
+    for (final raw in users) {
+      if (raw is! Map) continue;
+      final map = raw.cast<String, dynamic>();
+      final uid = (map['uid'] as String?)?.trim() ?? '';
+      final version = (map['avatar'] as String?)?.trim() ?? '';
+      if (uid.isEmpty || uid == account.uid) continue;
+      if (version.isEmpty) continue;
+      if (avatarVersions[uid] == version && avatarBytes.containsKey(uid)) {
+        continue;
+      }
+      avatarVersions[uid] = version;
+      _requestAvatar(uid, version);
+    }
+  }
+
   void _onIncomingDm(Map<String, dynamic> frame) {
     final from = frame['from'] as String? ?? '';
     if (from.isEmpty) return;
+    // 自己的消息被服务端回送回来时，不要建一个「和自己的私聊」。
+    if (from == account.uid) return;
     final v = (frame['v'] as num?)?.toInt() ?? 1;
     if (v >= 2) {
       // v2 端到端加密信封尚未在客户端实现，收到时明确提示而不是当明文显示。

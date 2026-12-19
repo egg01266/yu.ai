@@ -179,6 +179,7 @@ class _SearchScreenState extends State<SearchScreen> {
               name: contact.displayName,
               size: 40,
               colorSeed: contact.seed,
+              uid: contact.uid,
               showOnline: contact.online,
             ),
             const SizedBox(width: 12),

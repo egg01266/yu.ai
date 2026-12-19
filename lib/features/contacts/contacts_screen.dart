@@ -328,6 +328,7 @@ class _ContactRow extends StatelessWidget {
                 name: contact.displayName,
                 size: TgSize.avatar,
                 colorSeed: contact.seed,
+                uid: contact.uid,
                 showOnline: contact.online,
               ),
               const SizedBox(width: 12),

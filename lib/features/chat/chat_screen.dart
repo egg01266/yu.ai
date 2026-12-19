@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -825,13 +826,16 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _background(SettingsController settings) {
-    if (!settings.hasChatWallpaper) return const SizedBox.shrink();
+    // 单会话背景优先，没单独设才用全局背景。
+    final own = settings.convWallpaper(widget.conversationId);
+    final path = own.isNotEmpty ? own : settings.chatWallpaper;
+    if (path.isEmpty) return const SizedBox.shrink();
     final p = context.tg;
     return Stack(
       fit: StackFit.expand,
       children: [
         Image.file(
-          File(settings.chatWallpaper),
+          File(path),
           fit: BoxFit.cover,
           errorBuilder: (_, _, _) => const SizedBox.shrink(),
         ),
@@ -896,6 +900,7 @@ class _ChatScreenState extends State<ChatScreen> {
             size: 36,
             colorSeed: contact?.seed,
             showOnline: contact?.online ?? false,
+            uid: contact?.uid,
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -1116,6 +1121,67 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  /// 只给当前会话换背景，其他会话不受影响。
+  Future<void> _pickConvWallpaper(BuildContext context) async {
+    final settings = context.read<SettingsController>();
+    final id = widget.conversationId;
+    final hasOwn = settings.hasConvWallpaper(id);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: context.tg.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            ListTile(
+              leading: Icon(Icons.image_outlined,
+                  color: sheetContext.tg.accent),
+              title: Text(
+                hasOwn ? '换一张背景' : '给这个会话单独设背景',
+                style: TextStyle(color: sheetContext.tg.primaryText),
+              ),
+              subtitle: Text(
+                '只影响当前会话',
+                style: TextStyle(color: sheetContext.tg.secondaryText),
+              ),
+              onTap: () => Navigator.of(sheetContext).pop('pick'),
+            ),
+            if (hasOwn)
+              ListTile(
+                leading:
+                    Icon(Icons.restart_alt, color: sheetContext.tg.danger),
+                title: Text(
+                  '恢复默认背景',
+                  style: TextStyle(color: sheetContext.tg.danger),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('clear'),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (action == null || !context.mounted) return;
+    if (action == 'clear') {
+      await settings.clearConvWallpaper(id);
+      if (context.mounted) _toast('已恢复默认背景');
+      return;
+    }
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.image,
+      allowMultiple: false,
+      withData: false,
+    );
+    final path = picked?.files.single.path;
+    if (path == null || path.isEmpty) return;
+    await settings.setConvWallpaper(id, path);
+    if (context.mounted) _toast('这个会话的背景已更新');
+  }
+
   Future<void> _showActions(BuildContext context) async {
     final p = context.tg;
     final conversation = context.read<ChatStore>().conversationOf(
@@ -1139,6 +1205,14 @@ class _ChatScreenState extends State<ChatScreen> {
                 style: TextStyle(color: sheetContext.tg.primaryText),
               ),
               onTap: () => Navigator.of(sheetContext).pop('select'),
+            ),
+            ListTile(
+              leading: Icon(Icons.image_outlined, color: sheetContext.tg.accent),
+              title: Text(
+                '聊天背景',
+                style: TextStyle(color: sheetContext.tg.primaryText),
+              ),
+              onTap: () => Navigator.of(sheetContext).pop('wallpaper'),
             ),
             ListTile(
               leading: Icon(Icons.delete_outline, color: sheetContext.tg.danger),
@@ -1173,6 +1247,8 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!context.mounted) return;
     if (action == 'select') {
       _selectAll();
+    } else if (action == 'wallpaper') {
+      await _pickConvWallpaper(context);
     } else if (action == 'clear') {
       context.read<ChatStore>().clearHistory(widget.conversationId);
     } else if (action == 'leave' && conversation != null) {

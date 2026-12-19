@@ -137,6 +137,7 @@ class HomeScreen extends StatelessWidget {
                         size: 40,
                         colorSeed: c.seed,
                         showOnline: c.online,
+                        uid: c.uid,
                       ),
                       title: Text(
                         c.displayName,

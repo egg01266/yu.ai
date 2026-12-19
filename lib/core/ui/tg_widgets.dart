@@ -1,7 +1,10 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
+import '../../state/im_client.dart';
 import 'tg_theme.dart';
 
 /// 渐变圆形字母头像（用首字母/首两字代替图片）。
@@ -12,12 +15,27 @@ class TgAvatar extends StatelessWidget {
     this.size = 56,
     this.showOnline = false,
     this.colorSeed,
+    this.uid,
   });
 
   final String name;
   final double size;
   final bool showOnline;
   final int? colorSeed;
+
+  /// 有服务端头像就贴图；传 uid 时自动跟着头像更新。
+  final String? uid;
+
+  Uint8List? _image(BuildContext context) {
+    final key = uid?.trim() ?? '';
+    if (key.isEmpty) return null;
+    try {
+      return context.watch<ImClient>().avatarFor(key);
+    } catch (_) {
+      // 没有 Provider 的场景（独立预览）安静退回字母头像。
+      return null;
+    }
+  }
 
   static const _gradients = <List<Color>>[
     [Color(0xFFFF8850), Color(0xFFFF5E3A)],
@@ -41,6 +59,7 @@ class TgAvatar extends StatelessWidget {
     final p = TgTheme.of(context);
     final dot = size * 0.28;
     final colors = _gradients[(colorSeed ?? name.hashCode).abs() % _gradients.length];
+    final image = _image(context);
     return SizedBox(
       width: size,
       height: size,
@@ -51,23 +70,34 @@ class TgAvatar extends StatelessWidget {
             width: size,
             height: size,
             alignment: Alignment.center,
+            clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              gradient: LinearGradient(
-                colors: colors,
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
+              gradient: image == null
+                  ? LinearGradient(
+                      colors: colors,
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    )
+                  : null,
+              image: image == null
+                  ? null
+                  : DecorationImage(
+                      image: MemoryImage(image),
+                      fit: BoxFit.cover,
+                    ),
             ),
-            child: Text(
-              _initials,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: size * 0.38,
-                fontWeight: FontWeight.w500,
-                height: 1,
-              ),
-            ),
+            child: image == null
+                ? Text(
+                    _initials,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: size * 0.38,
+                      fontWeight: FontWeight.w500,
+                      height: 1,
+                    ),
+                  )
+                : null,
           ),
           if (showOnline)
             Positioned(

@@ -1,13 +1,17 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/app_version.dart';
+import '../../core/ui/app_toast.dart';
 import '../../core/ui/tg_theme.dart';
 import '../../core/ui/tg_widgets.dart';
 import '../../core/ui/update_dialog.dart';
 import '../../state/chat_store.dart';
 import '../../state/favorites_store.dart';
+import '../../core/media/avatar_image.dart';
 import '../../core/net/oct_client.dart';
 import '../../state/im_client.dart';
 import '../../state/settings_controller.dart';
@@ -52,10 +56,33 @@ class MineScreen extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
             child: Row(
               children: [
-                TgAvatar(
-                  name: im.selfName.isEmpty ? '我' : im.selfName,
-                  size: 64,
-                  colorSeed: settings.avatarSeed,
+                GestureDetector(
+                  onTap: () => _pickAvatar(context, im),
+                  child: Stack(
+                    children: [
+                      TgAvatar(
+                        name: im.selfName.isEmpty ? '我' : im.selfName,
+                        size: 64,
+                        colorSeed: settings.avatarSeed,
+                        uid: im.selfUid,
+                      ),
+                      Positioned(
+                        right: 0,
+                        bottom: 0,
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          decoration: BoxDecoration(
+                            color: p.accent,
+                            shape: BoxShape.circle,
+                            border: Border.all(color: p.surface, width: 2),
+                          ),
+                          child: const Icon(Icons.photo_camera_rounded,
+                              size: 12, color: Colors.white),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 const SizedBox(width: 16),
                 Expanded(
@@ -272,6 +299,38 @@ class MineScreen extends StatelessWidget {
       ),
     );
     if (confirmed == true) await im.logout();
+  }
+
+  /// 换头像：选图 → 本地压成 128px PNG → 传服务端，谁都能看到。
+  Future<void> _pickAvatar(BuildContext context, ImClient im) async {
+    if (im.selfUid.isEmpty) {
+      AppToast.show(context, '先登录账号才能设置头像');
+      return;
+    }
+    final picked = await FilePicker.platform.pickFiles(
+      type: FileType.image,
+      allowMultiple: false,
+      withData: true,
+    );
+    final file = picked?.files.single;
+    if (file == null) return;
+    final raw = file.bytes ??
+        (file.path == null ? null : await File(file.path!).readAsBytes());
+    if (raw == null || raw.isEmpty) return;
+    if (!context.mounted) return;
+    AppToast.show(context, '正在上传头像…');
+    try {
+      final png = await squareAvatarPng(raw);
+      await im.setAvatar(png);
+      if (!context.mounted) return;
+      AppToast.show(context, '头像已更新');
+    } on OctProtocolException catch (e) {
+      if (!context.mounted) return;
+      AppToast.show(context, e.message);
+    } catch (e) {
+      if (!context.mounted) return;
+      AppToast.show(context, '头像没传上去：$e');
+    }
   }
 
   Future<void> _pickWallpaper(

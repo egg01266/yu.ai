@@ -10,6 +10,7 @@ class SettingsController extends ChangeNotifier {
   static const String _kNickname = 'nickname';
   static const String _kAvatarSeed = 'avatar_seed';
   static const String _kChatWallpaper = 'chat_wallpaper';
+  static const String _kConvWallpaper = 'chat_wallpaper.conv.';
 
   ThemeMode _themeMode = ThemeMode.system;
   String _nickname = '我';
@@ -89,6 +90,58 @@ class SettingsController extends ChangeNotifier {
     await src.copy(dst);
     _chatWallpaper = dst;
     await _prefs.setString(_kChatWallpaper, dst);
+    notifyListeners();
+  }
+
+  /// 单个会话的专属背景；空串表示跟随全局。
+  String convWallpaper(String conversationId) {
+    if (conversationId.trim().isEmpty) return '';
+    final path = _prefs.getString('$_kConvWallpaper${conversationId.trim()}') ?? '';
+    if (path.isEmpty) return '';
+    if (!File(path).existsSync()) return '';
+    return path;
+  }
+
+  bool hasConvWallpaper(String conversationId) =>
+      convWallpaper(conversationId).isNotEmpty;
+
+  /// 给单个会话设背景：复制进应用目录，名字带会话 id，互不覆盖。
+  Future<void> setConvWallpaper(String conversationId, String sourcePath) async {
+    final id = conversationId.trim();
+    if (id.isEmpty) return;
+    final src = File(sourcePath);
+    if (!await src.exists()) return;
+    final dir = Directory(
+        '${(await getApplicationSupportDirectory()).path}/wallpaper');
+    await dir.create(recursive: true);
+    final name = sourcePath.split(RegExp(r'[\\/]')).last;
+    final dot = name.lastIndexOf('.');
+    final ext = dot < 0 ? 'jpg' : name.substring(dot + 1).toLowerCase();
+    final stamp = id.hashCode.toRadixString(16);
+    final dst = '${dir.path}/conv_$stamp.$ext';
+    final old = convWallpaper(id);
+    await src.copy(dst);
+    await _prefs.setString('$_kConvWallpaper$id', dst);
+    if (old.isNotEmpty && old != dst) {
+      try {
+        final file = File(old);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+    notifyListeners();
+  }
+
+  Future<void> clearConvWallpaper(String conversationId) async {
+    final id = conversationId.trim();
+    if (id.isEmpty) return;
+    final old = convWallpaper(id);
+    await _prefs.remove('$_kConvWallpaper$id');
+    if (old.isNotEmpty) {
+      try {
+        final file = File(old);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
     notifyListeners();
   }
 
