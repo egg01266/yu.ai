@@ -36,6 +36,10 @@ class OutboxItem {
   final String? fileName;
   final String? mime;
   final int fileSize;
+
+  /// 语音时长（毫秒），随 file.request 上送。
+  final int durationMs;
+
   final int createdAtMs;
 
   OutboxStatus status;
@@ -54,6 +58,7 @@ class OutboxItem {
     this.fileName,
     this.mime,
     this.fileSize = 0,
+    this.durationMs = 0,
     required this.createdAtMs,
     this.status = OutboxStatus.pending,
     this.attempts = 0,
@@ -77,6 +82,7 @@ class OutboxItem {
         'fileName': fileName,
         'mime': mime,
         'fileSize': fileSize,
+        'durationMs': durationMs,
         'createdAtMs': createdAtMs,
       };
 
@@ -95,6 +101,7 @@ class OutboxItem {
         fileName: m['fileName'] as String?,
         mime: m['mime'] as String?,
         fileSize: (m['fileSize'] as num?)?.toInt() ?? 0,
+        durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
         createdAtMs: (m['createdAtMs'] as num?)?.toInt() ?? 0,
       );
 }
@@ -248,6 +255,7 @@ class Outbox extends ChangeNotifier {
     required String fileName,
     required String mime,
     int size = 0,
+    int durationMs = 0,
   }) async {
     final conversation = store.conversationOf(conversationId);
     if (conversation == null) throw OctProtocolException('会话不存在');
@@ -285,6 +293,7 @@ class Outbox extends ChangeNotifier {
         fileName: fileName,
         fileSize: length,
         mime: mime,
+        durationMs: durationMs,
       ),
       preview: switch (kind) {
         MessageKind.image => '[图片]',
@@ -303,6 +312,7 @@ class Outbox extends ChangeNotifier {
       fileName: fileName,
       mime: mime,
       fileSize: length,
+      durationMs: durationMs,
       createdAtMs: now,
     );
     await _enqueue(item);
@@ -483,6 +493,7 @@ class Outbox extends ChangeNotifier {
           file: File(path),
           fileName: item.fileName ?? MediaStore.nameOf(path),
           mime: item.mime ?? 'application/octet-stream',
+          durationMs: item.durationMs,
           onProgress: (sent, total) {
             if (total > 0) {
               store.setMessageProgress(

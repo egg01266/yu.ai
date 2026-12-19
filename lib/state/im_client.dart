@@ -21,7 +21,7 @@ import 'chat_store.dart';
 enum ImStatus { offline, connecting, authenticating, online }
 
 /// 与服务端 `-min-build` 对齐；不兼容升级时两个客户端一起加。
-const int kClientBuild = 3;
+const int kClientBuild = 4;
 
 /// OctChat 协议客户端：鉴权、在线名单、私聊 / 群聊、好友、离线水位与文件。
 class ImClient extends ChangeNotifier {
@@ -684,8 +684,13 @@ class ImClient extends ChangeNotifier {
   void _onIncomingDm(Map<String, dynamic> frame) {
     final from = frame['from'] as String? ?? '';
     if (from.isEmpty) return;
-    // 自己的消息被服务端回送回来时，不要建一个「和自己的私聊」。
-    if (from == account.uid) return;
+    final synced = frame['sync'] == true;
+    // 自己的消息被服务端回送回来：普通回声丢掉；带 sync 的是「我在别的设备上发的」，
+    // 要落到本机对应会话里，这样手机发的电脑也能立刻看到。
+    if (from == account.uid) {
+      if (synced) _applySelfSync(frame);
+      return;
+    }
     final v = (frame['v'] as num?)?.toInt() ?? 1;
     if (v >= 2) {
       // v2 端到端加密信封尚未在客户端实现，收到时明确提示而不是当明文显示。
@@ -750,6 +755,44 @@ class ImClient extends ChangeNotifier {
       );
     }
     _trackOfflineId(frame);
+  }
+
+  /// 别的设备上发出的私聊消息同步到本机：落到对应会话，标记成「我发的」，
+  /// 不再当成新消息提醒。同一 msg_id 已经存在就跳过（本地回声优先）。
+  void _applySelfSync(Map<String, dynamic> frame) {
+    final to = (frame['to'] as String?)?.trim() ?? '';
+    if (to.isEmpty) return;
+    final msgId = (frame['msg_id'] as String?)?.trim() ?? '';
+    if (msgId.isEmpty) return;
+    final text = (frame['text'] as String?) ?? '';
+    final at = (frame['at'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+    final quote = TextControl.parseQuote(text);
+    final nativeReply = _nativeReplyOf(frame);
+    store.ensureContact(to, isFriend: true);
+    final conversation = store.ensureDm(to);
+    if (store.messageOf(conversation.id, msgId) != null) return;
+    final body = quote?.body ?? text;
+    store.addMessage(
+      conversation.id,
+      Message(
+        id: msgId,
+        msgId: msgId,
+        outgoing: true,
+        kind: MessageKind.text,
+        content: body,
+        timestampMs: at,
+        state: DeliveryState.sent,
+        v: (frame['v'] as num?)?.toInt() ?? 1,
+        seq: (frame['seq'] as num?)?.toInt() ?? 0,
+        replyName: nativeReply?.name ?? quote?.name,
+        replyExcerpt: nativeReply?.excerpt ?? quote?.excerpt,
+      ),
+      preview: body,
+      unread: false,
+    );
+    _trackOfflineId(frame);
+    notifyListeners();
   }
 
   /// 来一条新消息：不在这个会话里、且 App 不在前台时发本地通知。
@@ -902,6 +945,7 @@ class ImClient extends ChangeNotifier {
         '文件';
     final size = (file['size'] as num?)?.toInt() ?? 0;
     final sha = (file['sha256'] as String?) ?? '';
+    final durationMs = (file['duration_ms'] as num?)?.toInt() ?? 0;
 
     final Conversation conversation;
     if (gid.isNotEmpty) {
@@ -932,7 +976,7 @@ class ImClient extends ChangeNotifier {
             : isAudio
                 ? MessageKind.audio
                 : MessageKind.file;
-    store.addMessage(
+    final added = store.addMessage(
       conversation.id,
       Message(
         id: fileId,
@@ -946,6 +990,7 @@ class ImClient extends ChangeNotifier {
         fileSize: size,
         mime: mime,
         sha256: sha,
+        durationMs: durationMs,
       ),
       preview: switch (kind) {
         MessageKind.image => '[图片]',
@@ -960,9 +1005,48 @@ class ImClient extends ChangeNotifier {
       _notifyIncoming(
         conversation,
         senderName: '',
-        text: isImage ? '[图片]' : (isVideo ? '[视频]' : '[文件] $name'),
+        text: switch (kind) {
+          MessageKind.image => '[图片]',
+          MessageKind.video => '[视频]',
+          MessageKind.audio => '[语音]',
+          _ => '[文件] $name',
+        },
       );
     }
+    // 图片和语音按默认策略自动拉下来；视频和普通文件只占位，点开才下载。
+    if (added && owner != account.uid && (isImage || isAudio)) {
+      unawaited(_autoFetch(conversation.id, fileId, isAudio: isAudio));
+    }
+  }
+
+  /// 自动下载（图片 / 语音）：失败不打扰用户，点开时还能再拉一次。
+  Future<void> _autoFetch(
+    String conversationId,
+    String fileId, {
+    required bool isAudio,
+  }) async {
+    final message = store.messageOf(conversationId, 'file:$fileId');
+    if (message == null) return;
+    if (message.content.isNotEmpty && File(message.content).existsSync()) return;
+    try {
+      await downloadAttachment(
+        conversationId,
+        message,
+        onProgress: (received, total) {
+          if (total > 0) {
+            store.setMessageProgress(
+              conversationId,
+              message.msgId,
+              received / total,
+            );
+          }
+        },
+      );
+      store.setMessageProgress(conversationId, message.msgId, 0);
+    } catch (_) {
+      store.setMessageProgress(conversationId, message.msgId, 0);
+    }
+    if (isAudio) notifyListeners();
   }
 
   /// 离线补发帧带 `offline_id`，处理完统一 ack 一次。
@@ -1198,6 +1282,7 @@ class ImClient extends ChangeNotifier {
     required File file,
     required String fileName,
     required String mime,
+    int durationMs = 0,
     void Function(int sent, int total)? onProgress,
   }) async {
     _requireClient();
@@ -1213,6 +1298,7 @@ class ImClient extends ChangeNotifier {
       mime: mime,
       targetUid: conversation.isGroup ? null : conversation.peerUid,
       groupId: conversation.isGroup ? conversation.groupId : null,
+      durationMs: durationMs,
       onProgress: onProgress,
     );
     store.attachUpload(

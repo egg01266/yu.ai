@@ -38,6 +38,7 @@ class FileTransfer {
     String? targetUid,
     String? groupId,
     bool encrypted = false,
+    int durationMs = 0,
     void Function(int sent, int total)? onProgress,
   }) async {
     final length = await file.length();
@@ -59,6 +60,7 @@ class FileTransfer {
       'file_name': fileName,
       'chunk': OctLimits.chunkBytes,
       'enc': encrypted,
+      if (durationMs > 0) 'duration_ms': durationMs,
     });
 
     var offset = (ready['offset'] as num?)?.toInt() ?? 0;

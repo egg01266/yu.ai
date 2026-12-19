@@ -281,6 +281,7 @@ class _ChatScreenState extends State<ChatScreen> {
             path: clip.path,
             fileName: '语音 ${clip.seconds}s.ogg',
             mime: 'audio/ogg',
+            durationMs: clip.durationMs,
           );
     } on OctProtocolException catch (e) {
       _toast(e.message);
@@ -1705,6 +1706,30 @@ class _Bubble extends StatelessWidget {
                   ),
                 ],
               ),
+              const SizedBox(width: 10),
+              // 倍速：1× → 1.5× → 3×，点一下换档，正在放也立刻生效。
+              ValueListenableBuilder<double>(
+                valueListenable: VoicePlay.instance.rate,
+                builder: (context, rate, _) => InkWell(
+                  onTap: () => VoicePlay.instance.cycleRate(),
+                  borderRadius: BorderRadius.circular(20),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: p.accent.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      VoicePlay.labelOf(rate),
+                      style: TextStyle(
+                          color: p.accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         );
@@ -1857,8 +1882,12 @@ class _ChatEmpty extends StatelessWidget {
 }
 
 int _voiceSecondsOf(Message message) {
+  // 发送端录制时就带上了真实毫秒数，两端都读它，保证同一个数字。
+  if (message.durationMs > 0) {
+    return (message.durationMs / 1000).round().clamp(1, 600);
+  }
   final name = message.fileName ?? '';
-  final match = RegExp(r'(\d+)\s*s', caseSensitive: false).firstMatch(name);
+  final match = RegExp(r'(\d+)\s*[sS秒]', caseSensitive: false).firstMatch(name);
   final parsed = int.tryParse(match?.group(1) ?? '');
   if (parsed != null && parsed > 0) return parsed;
   // 64 kbps OGG ≈ 8 KB/秒。

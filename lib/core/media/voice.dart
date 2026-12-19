@@ -9,10 +9,14 @@ import 'package:record/record.dart';
 class VoiceClip {
   final String path;
 
-  /// 四舍五入到秒；下限 1 秒，避免 0 秒气泡。
-  final int seconds;
+  /// 录音时长（毫秒）。发消息时随附件上送，收端直接用它显示，
+  /// 不再各自按文件名或码率估算——那样两端会显示成两个数字。
+  final int durationMs;
 
-  const VoiceClip({required this.path, required this.seconds});
+  const VoiceClip({required this.path, required this.durationMs});
+
+  /// 四舍五入到秒；下限 1 秒，避免 0 秒气泡。
+  int get seconds => (durationMs / 1000).round().clamp(1, 1 << 30);
 
   int get bytes {
     try {
@@ -23,11 +27,14 @@ class VoiceClip {
   }
 }
 
-/// OGG(Opus) 录音：48 kHz 单声道 64 kbps，中等音质。
+/// OGG(Opus) 录音：48 kHz 单声道 64 kbps，中等音质，最长 10 分钟。
 class VoiceRecorder {
   final AudioRecorder _recorder = AudioRecorder();
   String? _path;
   DateTime? _startedAt;
+
+  /// 长语音上限：10 分钟（产品主打特性，不缩短）。
+  static const int maxMillis = 10 * 60 * 1000;
 
   bool get recording => _startedAt != null;
 
@@ -59,11 +66,11 @@ class VoiceRecorder {
     final path = await _recorder.stop() ?? _path;
     _path = null;
     if (path == null) return null;
-    final seconds =
-        (DateTime.now().difference(started).inMilliseconds / 1000).round();
+    final elapsed = DateTime.now().difference(started).inMilliseconds;
+    final durationMs = elapsed.clamp(1, maxMillis);
     final file = File(path);
     if (!file.existsSync() || file.lengthSync() <= 0) return null;
-    return VoiceClip(path: path, seconds: seconds < 1 ? 1 : seconds);
+    return VoiceClip(path: path, durationMs: durationMs);
   }
 
   Future<void> cancel() async {
@@ -85,7 +92,7 @@ class VoiceRecorder {
   }
 }
 
-/// 全局只有一个播放器：同一时间只放一条语音。
+/// 全局只有一个播放器：同一时间只放一条语音，倍速档位也全局共享。
 class VoicePlay {
   VoicePlay._();
 
@@ -93,6 +100,35 @@ class VoicePlay {
   static final AudioPlayer _player = AudioPlayer();
 
   final ValueNotifier<String?> playing = ValueNotifier<String?>(null);
+
+  /// 倍速档位：1× / 1.5× / 3×。
+  static const List<double> rates = <double>[1.0, 1.5, 3.0];
+
+  /// 当前倍速，默认原速。
+  final ValueNotifier<double> rate = ValueNotifier<double>(1.0);
+
+  static String labelOf(double value) {
+    if (value == value.roundToDouble()) return '${value.toInt()}×';
+    return '${value.toStringAsFixed(1)}×';
+  }
+
+  String get rateLabel => labelOf(rate.value);
+
+  /// 切到下一档；正在播放时立刻生效。
+  Future<void> cycleRate() async {
+    final index = rates.indexOf(rate.value);
+    final next = rates[(index < 0 ? 0 : index + 1) % rates.length];
+    await setRate(next);
+  }
+
+  Future<void> setRate(double value) async {
+    rate.value = rates.contains(value) ? value : 1.0;
+    try {
+      await _player.setPlaybackRate(rate.value);
+    } catch (_) {
+      // 某些平台/解码器不支持改速率，就当没改；不影响播放本身。
+    }
+  }
 
   Future<void> toggle(String key, String path) async {
     if (playing.value == key) {
@@ -103,6 +139,10 @@ class VoicePlay {
     try {
       await _player.play(DeviceFileSource(path));
       playing.value = key;
+      // play 之后设置才稳：部分平台上 play 会重置速率。
+      try {
+        await _player.setPlaybackRate(rate.value);
+      } catch (_) {}
       _player.onPlayerComplete.first.then((_) {
         if (playing.value == key) playing.value = null;
       });

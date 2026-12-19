@@ -51,6 +51,9 @@ class Message {
   String? mime;
   String? sha256;
 
+  /// 语音时长（毫秒）：发送端录制时算好随附件上送，两端显示同一个数。
+  int durationMs;
+
   /// 上传 / 下载进度 0~1，只在本机内存里用，不落库。
   double progress;
 
@@ -80,6 +83,7 @@ class Message {
     this.fileSize,
     this.mime,
     this.sha256,
+    this.durationMs = 0,
     this.progress = 0,
     this.replyName,
     this.replyExcerpt,
@@ -101,6 +105,7 @@ class Message {
     int? fileSize,
     String? mime,
     String? sha256,
+    int? durationMs,
     double? progress,
   }) =>
       Message(
@@ -119,6 +124,7 @@ class Message {
         fileSize: fileSize ?? this.fileSize,
         mime: mime ?? this.mime,
         sha256: sha256 ?? this.sha256,
+        durationMs: durationMs ?? this.durationMs,
         progress: progress ?? this.progress,
         replyName: replyName,
         replyExcerpt: replyExcerpt,
@@ -142,6 +148,7 @@ class Message {
         'fileSize': fileSize,
         'mime': mime,
         'sha256': sha256,
+        'durationMs': durationMs,
         'replyName': replyName,
         'replyExcerpt': replyExcerpt,
         'recalled': recalled,
@@ -167,6 +174,7 @@ class Message {
         fileSize: (m['fileSize'] as num?)?.toInt(),
         mime: m['mime'] as String?,
         sha256: m['sha256'] as String?,
+        durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
         replyName: m['replyName'] as String?,
         replyExcerpt: m['replyExcerpt'] as String?,
         recalled: (m['recalled'] as bool?) ?? false,
