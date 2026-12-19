@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:hive/hive.dart';
 
 /// 崩溃页：界面构建出错时替换掉出错的那块，未捕获的异步异常则弹窗提示。
 ///
@@ -43,6 +44,7 @@ class CrashGuard {
     lastError = text;
     debugPrint('[crash] $text');
     if (_isNetworkError(error)) return;
+    if (_isStorageHiccup(error)) return;
     final nav = navigatorKey.currentState;
     if (nav == null || _dialogOpen || !nav.mounted) return;
     _dialogOpen = true;
@@ -76,6 +78,16 @@ class CrashGuard {
       'OS Error',
     ];
     return marks.any(text.contains);
+  }
+
+  /// 本地库的瞬时问题（换号瞬间的旧盒子、写盘被打断）会在下一次读写自愈，
+  /// 不值得打断用户；只留日志。真正的崩溃仍然走上面的弹窗。
+  static bool _isStorageHiccup(Object error) {
+    if (error is HiveError) return true;
+    final text = error.toString();
+    return text.contains('HiveError') ||
+        text.contains('Box has already been closed') ||
+        text.contains('Box not found');
   }
 
   /// 重载界面。

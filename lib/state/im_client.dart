@@ -918,15 +918,27 @@ class ImClient extends ChangeNotifier {
     final lower = mime.toLowerCase();
     final isImage = lower.startsWith('image/');
     final isVideo = lower.startsWith('video/');
+    // 语音走的是普通附件通道，服务端只给 mime + 展示名；这里按 mime/扩展名认回语音，
+    // 否则收端会把它当成文件（能播放，但图标是文件）。
+    final nameLower = name.toLowerCase();
+    final isAudio = lower.startsWith('audio/') ||
+        lower.contains('ogg') ||
+        nameLower.endsWith('.ogg') ||
+        nameLower.endsWith('.wav');
+    final kind = isImage
+        ? MessageKind.image
+        : isVideo
+            ? MessageKind.video
+            : isAudio
+                ? MessageKind.audio
+                : MessageKind.file;
     store.addMessage(
       conversation.id,
       Message(
         id: fileId,
         msgId: 'file:$fileId',
         outgoing: owner == account.uid,
-        kind: isImage
-            ? MessageKind.image
-            : (isVideo ? MessageKind.video : MessageKind.file),
+        kind: kind,
         content: '',
         timestampMs: now,
         fileId: fileId,
@@ -935,9 +947,13 @@ class ImClient extends ChangeNotifier {
         mime: mime,
         sha256: sha,
       ),
-      preview: isImage
-          ? '[图片]'
-          : (isVideo ? '[视频]' : '[文件] $name'),
+      preview: switch (kind) {
+        MessageKind.image => '[图片]',
+        MessageKind.video => '[视频]',
+        MessageKind.audio => '[语音]',
+        MessageKind.file => '[文件] $name',
+        MessageKind.text => name,
+      },
       unread: activeConversationId != conversation.id,
     );
     if (owner != account.uid && activeConversationId != conversation.id) {

@@ -152,10 +152,7 @@ class Message {
         id: m['id'] as String,
         msgId: (m['msgId'] as String?) ?? '',
         outgoing: (m['outgoing'] as bool?) ?? false,
-        kind: MessageKind.values.firstWhere(
-          (k) => k.name == m['kind'],
-          orElse: () => MessageKind.text,
-        ),
+        kind: _kindOf(m),
         content: (m['content'] as String?) ?? '',
         timestampMs: (m['timestampMs'] as num?)?.toInt() ?? 0,
         state: DeliveryState.values.firstWhere(
@@ -175,4 +172,23 @@ class Message {
         recalled: (m['recalled'] as bool?) ?? false,
         senderName: m['senderName'] as String?,
       );
+
+  /// 老版本把语音当成文件存过（收端只认扩展名才能还原），读盘时顺手纠正：
+  /// 语音气泡和文件气泡是完全不同的两块界面，历史记录也得对。
+  static MessageKind _kindOf(Map<String, dynamic> m) {
+    final stored = MessageKind.values.firstWhere(
+      (k) => k.name == m['kind'],
+      orElse: () => MessageKind.text,
+    );
+    if (stored != MessageKind.file) return stored;
+    final name = ((m['fileName'] as String?) ?? '').toLowerCase();
+    final mime = ((m['mime'] as String?) ?? '').toLowerCase();
+    if (name.endsWith('.ogg') ||
+        name.endsWith('.wav') ||
+        mime.startsWith('audio/') ||
+        mime.contains('ogg')) {
+      return MessageKind.audio;
+    }
+    return stored;
+  }
 }
